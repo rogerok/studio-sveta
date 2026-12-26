@@ -114,6 +114,7 @@ import {
   isLightColorId,
   isLightColorValue,
   lightColorCss,
+  lightSettingsEqual,
   loadSceneState,
   saveSceneState,
   withAzimuth,
@@ -132,6 +133,10 @@ import { remoteSceneFromStorageEvent } from './tabSync';
 
 /** Пауза, после которой серия wheel-событий считается одной законченной операцией. */
 const WHEEL_GROUP_MS = 300;
+/** Задержка отложенной записи обычных изменений сцены (мс). */
+const SAVE_DEBOUNCE_MS = 140;
+/** Интервал троттлинга записи во время анимации света (мс): без сброса таймера на каждый кадр. */
+const ANIMATION_SAVE_THROTTLE_MS = 500;
 /** Сколько держится неназойливая плашка «Изменение отменено». */
 const UNDO_TOAST_MS = 1800;
 /** Сколько держится сообщение о переданном снимке. */
@@ -269,15 +274,16 @@ let openedPanel: PanelKind = 'light';
 let panelKindToRestore: PanelKind = 'light';
 let fatalShown = false;
 let saveTimer: number | null = null;
+let animationSaveTimer: number | null = null;
 
 const history = new SceneHistory();
 let drawingMode: DrawingModeState = NORMAL_DRAWING_MODE;
 /**
  * Идущая анимация света: какую лампу ведём (выбрана в момент запуска и до
- * конца пробега не меняется), идентификатор кадра requestAnimationFrame и
- * время предыдущего кадра. null — анимация не идёт.
+ * конца пробега не меняется), идентификатор кадра requestAnimationFrame,
+ * время предыдущего кадра и факт реального сдвига азимута. null — анимация не идёт.
  */
-let lightAnimation: { slot: LampSlot; rafId: number; lastTickMs: number } | null = null;
+let lightAnimation: { slot: LampSlot; rafId: number; lastTickMs: number; moved: boolean } | null = null;
 
 /** Активные непрерывные операции (холст, лампа, ползунок). Одна — один шаг истории. */
 const activeSources = new Set<OperationSource>();
@@ -399,17 +405,42 @@ let reserveTop = 0;
 /* Сохранение состояния                                                */
 /* ------------------------------------------------------------------ */
 
-function flushSave(): void {
+function cancelPendingSaves(): void {
   if (saveTimer !== null) {
     window.clearTimeout(saveTimer);
     saveTimer = null;
   }
+  if (animationSaveTimer !== null) {
+    window.clearTimeout(animationSaveTimer);
+    animationSaveTimer = null;
+  }
+}
+
+function flushSave(): void {
+  cancelPendingSaves();
   saveSceneState(storage, state);
 }
 
 function scheduleSave(): void {
+  if (animationSaveTimer !== null) {
+    window.clearTimeout(animationSaveTimer);
+    animationSaveTimer = null;
+  }
   if (saveTimer !== null) window.clearTimeout(saveTimer);
-  saveTimer = window.setTimeout(flushSave, 140);
+  saveTimer = window.setTimeout(flushSave, SAVE_DEBOUNCE_MS);
+}
+
+/**
+ * Троттленная запись во время анимации света: таймер не пересоздаётся на
+ * каждом кадре rAF (60–120 FPS), а снимок пишется не чаще раза в 500 мс.
+ * При остановке анимации вызывается обычный scheduleSave() для записи итога.
+ */
+function scheduleAnimationSave(): void {
+  if (animationSaveTimer !== null) return;
+  animationSaveTimer = window.setTimeout(() => {
+    animationSaveTimer = null;
+    saveSceneState(storage, state);
+  }, ANIMATION_SAVE_THROTTLE_MS);
 }
 
 window.addEventListener('pagehide', flushSave);
@@ -429,7 +460,15 @@ window.addEventListener('storage', (event) => {
   if (!ready || fatalShown || drawingMode.active || storage === null) return;
   const incoming = remoteSceneFromStorageEvent(event);
   if (!incoming) return;
-  if (saveTimer !== null || activeSources.size > 0 || wheelTimer !== null || lightAnimation !== null) return;
+  if (
+    saveTimer !== null ||
+    animationSaveTimer !== null ||
+    activeSources.size > 0 ||
+    wheelTimer !== null ||
+    lightAnimation !== null
+  ) {
+    return;
+  }
   const hadSurface = state.surface !== null;
   state = incoming;
   // Как и при отмене: если выбранной лампы в чужой сцене нет, активной снова
@@ -721,6 +760,8 @@ function cancelPhotoFormat(): void {
 function onPhotoSaveClick(): void {
   if (!ready || fatalShown || drawingMode.active || subjectLoading || photoBusy || saveFallback.open || photoFormat.open) return;
   if (!scene) return;
+  // Снимок фиксирует текущий кадр: бег лампы останавливается до открытия диалога.
+  if (lightAnimation) stopLightAnimation();
   showPhotoFormat();
 }
 
@@ -1057,6 +1098,10 @@ function commitOperation(before: SceneState, after: SceneState = state): boolean
 /** Начало непрерывной операции: общая точка отсчёта для всех активных источников. */
 function beginContinuous(source: OperationSource): void {
   if (drawingMode.active || fatalShown || !ready) return;
+  // Любой новый непрерывный жест (холст, схема света, ползунок, пикер) сначала
+  // останавливает и коммитит анимацию света отдельным шагом истории, чтобы не
+  // склеивать её с ручным действием и сохранять хронологический порядок Undo.
+  if (lightAnimation && source !== 'animation') stopLightAnimation();
   if (activeSources.size === 0) {
     flushWheelGroup();
     operationBase = state;
@@ -1148,10 +1193,7 @@ function undoLast(): void {
   analysisPanel?.sync(state);
   syncSubjectUi();
   if (hadSurface !== (state.surface !== null)) refreshLayout();
-  if (saveTimer !== null) {
-    window.clearTimeout(saveTimer);
-    saveTimer = null;
-  }
+  cancelPendingSaves();
   saveSceneState(storage, state);
   updateUndoHistoryUi();
   updateHint();
@@ -1515,10 +1557,14 @@ function renderCompositionOverlayNow(): void {
   compositionOverlay.classList.toggle('is-capturing', interactive);
   const width = Math.max(1, rect.width);
   const height = Math.max(1, rect.height);
-  compositionOverlay.style.left = `${rect.x}px`;
-  compositionOverlay.style.top = `${rect.y}px`;
-  compositionOverlay.style.width = `${width}px`;
-  compositionOverlay.style.height = `${height}px`;
+  const left = `${rect.x}px`;
+  const top = `${rect.y}px`;
+  const cssWidth = `${width}px`;
+  const cssHeight = `${height}px`;
+  if (compositionOverlay.style.left !== left) compositionOverlay.style.left = left;
+  if (compositionOverlay.style.top !== top) compositionOverlay.style.top = top;
+  if (compositionOverlay.style.width !== cssWidth) compositionOverlay.style.width = cssWidth;
+  if (compositionOverlay.style.height !== cssHeight) compositionOverlay.style.height = cssHeight;
   const sighting = sightingDraft
     ? {
         a: sightingDraft.a,
@@ -1620,6 +1666,7 @@ function onCompositionPointerDown(event: PointerEvent): void {
   if (compositionPointer !== null) return;
   const point = overlayPoint(event);
   if (!point) return;
+  if (lightAnimation) stopLightAnimation();
   event.preventDefault();
   event.stopPropagation();
   compositionPointer = {
@@ -2164,6 +2211,7 @@ function onRotate(dxPx: number, dyPx: number): void {
   // При активном «Визире»/«Пипетке» одиночное касание не должно случайно
   // вращать модель (в т.ч. остаток пальца после двухпальцевого жеста камеры).
   if (activeCompositionTool !== null) return;
+  if (lightAnimation) stopLightAnimation();
   const rotated = withRotation(state, dxPx * DRAG_YAW_DEG_PER_PX, dyPx * DRAG_PITCH_DEG_PER_PX);
   if (rotated.yaw === state.yaw && rotated.pitch === state.pitch) return;
   const firstTurn = !state.hasRotated;
@@ -2189,6 +2237,7 @@ function applyView(view: { zoom: number; panX: number; panY: number }): void {
  */
 function onPinch(effect: { zoomFactor: number; dx: number; dy: number; midX: number; midY: number }): void {
   if (drawingMode.active || fatalShown) return;
+  if (lightAnimation) stopLightAnimation();
   const rect = canvas.getBoundingClientRect();
   const width = canvas.clientWidth || window.innerWidth;
   const height = canvas.clientHeight || window.innerHeight;
@@ -2222,6 +2271,7 @@ function onPinch(effect: { zoomFactor: number; dx: number; dy: number; midX: num
  */
 function onPanByMouse(dxPx: number, dyPx: number): void {
   if (drawingMode.active || fatalShown) return;
+  if (lightAnimation) stopLightAnimation();
   const screenDx = state.analysis.mirrored ? -dxPx : dxPx;
   const view = panViewByPixels(
     canvas.clientWidth || window.innerWidth,
@@ -2239,6 +2289,9 @@ function onPanByMouse(dxPx: number, dyPx: number): void {
 /** Колесо: серия событий копится как одна операция до паузы или другого действия. */
 function onWheelZoom(factor: number): void {
   if (drawingMode.active || fatalShown) return;
+  // Колесо сначала останавливает и коммитит шаг анимации света, и только потом
+  // снимает wheelBase — так Undo всегда откатывает операции в обратном порядке.
+  if (lightAnimation) stopLightAnimation();
   const width = canvas.clientWidth || window.innerWidth;
   const height = canvas.clientHeight || window.innerHeight;
   const base = computeFrame(width, height, 1, reserveTop);
@@ -2265,27 +2318,98 @@ function onWheelZoom(factor: number): void {
   }, WHEEL_GROUP_MS);
 }
 
-function onPanelChange(next: SceneState, source: 'panel' | 'animation' = 'panel'): void {
+function currentAzimuth(s: SceneState, slot: LampSlot): number | null {
+  if (slot === 'primary') return s.azimuth;
+  const lamp = slot === 'second' ? s.secondLight : s.thirdLight;
+  return lamp ? lamp.azimuth : null;
+}
+
+/**
+ * Возвращает слот лампы, если между before и after изменился только её азимут.
+ * Позволяет горячему пути ведения лампы по схеме обновлять только маркер орбиты.
+ */
+function changedAzimuthOnlySlot(before: SceneState, after: SceneState): LampSlot | null {
+  if (before.elevation !== after.elevation || before.primaryLight !== after.primaryLight) {
+    return null;
+  }
+  if (before.azimuth !== after.azimuth) {
+    return before.secondLight === after.secondLight && before.thirdLight === after.thirdLight
+      ? 'primary'
+      : null;
+  }
+  if (before.secondLight !== after.secondLight) {
+    if (
+      before.thirdLight !== after.thirdLight ||
+      before.secondLight === null ||
+      after.secondLight === null ||
+      before.secondLight.azimuth === after.secondLight.azimuth ||
+      before.secondLight.elevation !== after.secondLight.elevation ||
+      !lightSettingsEqual(before.secondLight, after.secondLight)
+    ) {
+      return null;
+    }
+    return 'second';
+  }
+  if (before.thirdLight !== after.thirdLight) {
+    if (
+      before.thirdLight === null ||
+      after.thirdLight === null ||
+      before.thirdLight.azimuth === after.thirdLight.azimuth ||
+      before.thirdLight.elevation !== after.thirdLight.elevation ||
+      !lightSettingsEqual(before.thirdLight, after.thirdLight)
+    ) {
+      return null;
+    }
+    return 'third';
+  }
+  return null;
+}
+
+function onPanelChange(next: SceneState): void {
   if (drawingMode.active || fatalShown) return;
   // Любое ручное изменение (панель, клавиатура, выбор модели, добавление или
   // удаление лампы) останавливает бег лампы до сравнения состояний: даже
   // клик по уже выбранному цвету — намерение художника остановить анимацию.
-  // Собственные тики анимации приходят с source='animation' и её не трогают.
-  if (lightAnimation && source !== 'animation') stopLightAnimation();
+  if (lightAnimation) stopLightAnimation();
   if (sceneValuesEqual(next, state)) return;
   const before = state;
   // Дискретное изменение (клавиатура, ввод без pointerdown) — отдельный шаг:
   // незакрытая серия колеса должна попасть в историю раньше него.
   if (activeSources.size === 0) flushWheelGroup();
   const envPresenceChanged = (before.surface !== null) !== (next.surface !== null);
+  const lightChanged =
+    before.azimuth !== next.azimuth ||
+    before.elevation !== next.elevation ||
+    before.primaryLight !== next.primaryLight ||
+    before.secondLight !== next.secondLight ||
+    before.thirdLight !== next.thirdLight;
+  const sceneChanged =
+    before.subject !== next.subject ||
+    before.backdrop !== next.backdrop ||
+    before.surface !== next.surface;
+  const subjectUiChanged =
+    before.subject !== next.subject ||
+    before.backdrop?.id !== next.backdrop?.id ||
+    before.surface?.id !== next.surface?.id;
+  const analysisChanged = before.analysis !== next.analysis;
+  const compositionChanged = before.composition !== next.composition;
+  const viewChanged =
+    before.zoom !== next.zoom || before.panX !== next.panX || before.panY !== next.panY;
+  const azimuthOnlySlot = lightChanged ? changedAzimuthOnlySlot(before, next) : null;
+
   state = next;
-  const lightAnnouncement = lightChangeAnnouncement(before, state);
+  const lightAnnouncement =
+    lightChanged && azimuthOnlySlot === null ? lightChangeAnnouncement(before, state) : null;
   scene?.apply(state);
-  lightPanel?.sync(state, activeLamp);
-  scenePanel?.sync(state);
-  analysisPanel?.sync(state);
-  syncCompositionView();
-  syncSubjectUi();
+  if (lightChanged) {
+    if (azimuthOnlySlot !== null) lightPanel?.syncOrbit(state, azimuthOnlySlot);
+    else lightPanel?.sync(state, activeLamp);
+  }
+  if (sceneChanged) scenePanel?.sync(state);
+  if (analysisChanged) analysisPanel?.sync(state);
+  if (compositionChanged) syncCompositionView();
+  else if (viewChanged) compositionPanel?.syncViewControls(state);
+  if (subjectUiChanged) syncSubjectUi();
   if (envPresenceChanged) refreshLayout();
   scheduleSave();
   if (activeSources.size === 0) commitOperation(before, state);
@@ -2337,30 +2461,46 @@ function startLightAnimation(): void {
   if (!getLamp(state, slot)) return;
   beginContinuous('animation');
   if (!activeSources.has('animation')) return;
-  lightAnimation = { slot, rafId: 0, lastTickMs: performance.now() };
+  lightAnimation = { slot, rafId: 0, lastTickMs: performance.now(), moved: false };
   lightPanel?.setAnimationActive(true);
   lightAnimation.rafId = requestAnimationFrame(tickLightAnimation);
   announce('Анимация света включена: лампа обходит модель по кругу.');
 }
 
 /**
+ * Горячий путь одного кадра анимации (60–120 FPS): обновляет только 3D-сцену,
+ * маркер круговой схемы (если панель света открыта) и троттленное сохранение.
+ * Не клонирует SceneState, не трогает скрытые панели и SVG-оверлей композиции.
+ */
+function applyLightAnimationTick(next: SceneState, slot: LampSlot): void {
+  if (drawingMode.active || fatalShown) return;
+  if (next === state) return;
+  state = next;
+  if (lightAnimation) lightAnimation.moved = true;
+  scene?.apply(state);
+  if (panelOpen && openedPanel === 'light') {
+    lightPanel?.syncOrbit(state, slot);
+  }
+  scheduleAnimationSave();
+}
+
+/**
  * Один кадр анимации. Шаг считается от реального времени, прошедшего с
  * прошлого кадра (nextAzimuth сам ограничивает скачок 250 мс), и применяется
- * к той лампе, с которой анимация была запущена. Тик передаёт
- * source='animation', чтобы onPanelChange не остановил сам себя.
+ * к той лампе, с которой анимация была запущена.
  */
 function tickLightAnimation(now: number): void {
   const animation = lightAnimation;
   if (!animation) return;
-  const lamp = getLamp(state, animation.slot);
-  if (!lamp) {
+  const azimuth = currentAzimuth(state, animation.slot);
+  if (azimuth === null) {
     stopLightAnimation();
     return;
   }
   const dt = now - animation.lastTickMs;
   animation.lastTickMs = now;
-  const next = withAzimuth(state, nextAzimuth(lamp.azimuth, dt), animation.slot);
-  onPanelChange(next, 'animation');
+  const next = withAzimuth(state, nextAzimuth(azimuth, dt), animation.slot);
+  applyLightAnimationTick(next, animation.slot);
   if (lightAnimation === animation) {
     animation.rafId = requestAnimationFrame(tickLightAnimation);
   }
@@ -2369,6 +2509,7 @@ function tickLightAnimation(now: number): void {
 /**
  * Останавливает анимацию (если она идёт): отменяет кадр, закрывает
  * непрерывную операцию 'animation' (один шаг истории за весь пробег),
+ * сбрасывает троттлинг сохранения, фиксирует запись итогового угла,
  * отпускает кнопку и озвучивает остановку. Повторный вызов безопасен.
  */
 function stopLightAnimation(): void {
@@ -2376,7 +2517,12 @@ function stopLightAnimation(): void {
   if (!animation) return;
   lightAnimation = null;
   cancelAnimationFrame(animation.rafId);
+  if (animationSaveTimer !== null) {
+    window.clearTimeout(animationSaveTimer);
+    animationSaveTimer = null;
+  }
   endContinuous('animation');
+  if (animation.moved) scheduleSave();
   lightPanel?.setAnimationActive(false);
   announce('Анимация света остановлена.');
 }
@@ -2452,11 +2598,15 @@ function openPanelKind(kind: PanelKind): void {
   panelOpen = true;
   openedPanel = kind;
   renderUi();
-  lightPanel?.sync(state, activeLamp);
-  scenePanel?.sync(state);
-  analysisPanel?.sync(state);
-  compositionPanel?.sync(state);
-  syncSubjectUi();
+  if (kind === 'light') {
+    lightPanel?.sync(state, activeLamp);
+  } else if (kind === 'model') {
+    scenePanel?.sync(state);
+    syncSubjectUi();
+  } else {
+    analysisPanel?.sync(state);
+    compositionPanel?.sync(state);
+  }
   // Передаём фокус самой панели (не сцене): кадр и свет при этом не меняются.
   panelElementFor(kind).focus({ preventScroll: true });
 }
