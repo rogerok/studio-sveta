@@ -79,36 +79,99 @@ export class AnalysisPanel {
   private readonly dom: AnalysisPanelDom;
   private readonly callbacks: AnalysisPanelCallbacks;
   private thresholdPointerActive = false;
+  private thresholdPointerId: number | null = null;
   private squintPointerActive = false;
+  private squintPointerId: number | null = null;
+  private readonly cleanups: Array<() => void> = [];
 
   constructor(panel: HTMLElement, initialState: SceneState, callbacks: AnalysisPanelCallbacks) {
     this.dom = readDom(panel);
     this.callbacks = callbacks;
 
     for (const button of this.dom.modes) {
-      button.addEventListener('click', () => this.onModeClick(button));
+      this.listen(button, 'click', () => this.onModeClick(button));
     }
 
     const { threshold, squint } = this.dom;
-    threshold.addEventListener('input', this.onThresholdInput);
-    threshold.addEventListener('change', this.onThresholdChange);
-    threshold.addEventListener('pointerdown', this.onThresholdPointerDown);
-    threshold.addEventListener('pointerup', this.onThresholdPointerEnd);
-    threshold.addEventListener('pointercancel', this.onThresholdPointerEnd);
-    threshold.addEventListener('lostpointercapture', this.onThresholdPointerEnd);
+    this.listen(threshold, 'input', this.onThresholdInput);
+    this.listen(threshold, 'change', this.onThresholdChange);
+    this.listen(threshold, 'pointerdown', this.onThresholdPointerDown);
+    this.listen(threshold, 'pointerup', this.onThresholdPointerEnd);
+    this.listen(threshold, 'pointercancel', this.onThresholdPointerEnd);
+    this.listen(threshold, 'lostpointercapture', this.onThresholdPointerEnd);
 
-    squint.addEventListener('input', this.onSquintInput);
-    squint.addEventListener('change', this.onSquintChange);
-    squint.addEventListener('pointerdown', this.onSquintPointerDown);
-    squint.addEventListener('pointerup', this.onSquintPointerEnd);
-    squint.addEventListener('pointercancel', this.onSquintPointerEnd);
-    squint.addEventListener('lostpointercapture', this.onSquintPointerEnd);
+    this.listen(squint, 'input', this.onSquintInput);
+    this.listen(squint, 'change', this.onSquintChange);
+    this.listen(squint, 'pointerdown', this.onSquintPointerDown);
+    this.listen(squint, 'pointerup', this.onSquintPointerEnd);
+    this.listen(squint, 'pointercancel', this.onSquintPointerEnd);
+    this.listen(squint, 'lostpointercapture', this.onSquintPointerEnd);
 
-    this.dom.mirror.addEventListener('click', this.onMirrorClick);
-    this.dom.reset.addEventListener('click', this.onResetClick);
-    this.dom.done.addEventListener('click', () => this.callbacks.onClose());
-    window.addEventListener('blur', this.onWindowBlur);
+    this.listen(this.dom.mirror, 'click', this.onMirrorClick);
+    this.listen(this.dom.reset, 'click', this.onResetClick);
+    this.listen(this.dom.done, 'click', () => this.callbacks.onClose());
+    // Отпускание указателя за пределами ползунка ловим на window в фазе захвата,
+    // чтобы threshold/squint не зависали в activeSources.
+    this.listen(window, 'pointerup', this.onWindowPointerEnd, { capture: true });
+    this.listen(window, 'pointercancel', this.onWindowPointerEnd, { capture: true });
+    this.listen(window, 'blur', this.onWindowBlur);
     this.sync(initialState);
+  }
+
+  private listen<K extends keyof WindowEventMap>(
+    target: Window,
+    type: K,
+    listener: (event: WindowEventMap[K]) => void,
+    options?: boolean | AddEventListenerOptions,
+  ): void;
+  private listen<K extends keyof HTMLElementEventMap>(
+    target: HTMLElement,
+    type: K,
+    listener: (event: HTMLElementEventMap[K]) => void,
+    options?: boolean | AddEventListenerOptions,
+  ): void;
+  private listen(
+    target: EventTarget,
+    type: string,
+    listener: EventListener,
+    options?: boolean | AddEventListenerOptions,
+  ): void;
+  private listen(
+    target: EventTarget,
+    type: string,
+    listener: (...args: never[]) => void,
+    options?: boolean | AddEventListenerOptions,
+  ): void {
+    const fn = listener as EventListener;
+    if (options === undefined) {
+      target.addEventListener(type, fn);
+      this.cleanups.push(() => target.removeEventListener(type, fn));
+    } else {
+      target.addEventListener(type, fn, options);
+      this.cleanups.push(() => target.removeEventListener(type, fn, options));
+    }
+  }
+
+  /** Завершает все незакрытые непрерывные операции ползунков панели. */
+  endActiveOperations(): void {
+    if (this.thresholdPointerActive) {
+      this.thresholdPointerActive = false;
+      this.thresholdPointerId = null;
+      this.callbacks.onOperationEnd('threshold');
+    }
+    if (this.squintPointerActive) {
+      this.squintPointerActive = false;
+      this.squintPointerId = null;
+      this.callbacks.onOperationEnd('squint');
+    }
+  }
+
+  /** Снимает все слушатели панели и закрывает активные непрерывные операции. */
+  dispose(): void {
+    this.endActiveOperations();
+    while (this.cleanups.length > 0) {
+      this.cleanups.pop()?.();
+    }
   }
 
   /** Приводит кнопки, ползунки, подписи и видимость границы в соответствие снимку. */
@@ -170,15 +233,39 @@ export class AnalysisPanel {
   };
 
   private readonly onThresholdPointerDown = (event: PointerEvent): void => {
-    if (this.thresholdPointerActive) return;
     if (event.pointerType === 'mouse' && event.button !== 0) return;
+    const pointerId = typeof event.pointerId === 'number' ? event.pointerId : null;
+    if (this.thresholdPointerActive) {
+      if (
+        event.isPrimary &&
+        this.thresholdPointerId !== null &&
+        pointerId !== null &&
+        pointerId !== this.thresholdPointerId
+      ) {
+        this.thresholdPointerActive = false;
+        this.thresholdPointerId = null;
+        this.callbacks.onOperationEnd('threshold');
+      } else {
+        return;
+      }
+    }
     this.thresholdPointerActive = true;
+    this.thresholdPointerId = pointerId;
     this.callbacks.onOperationStart('threshold');
   };
 
-  private readonly onThresholdPointerEnd = (): void => {
+  private readonly onThresholdPointerEnd = (event?: PointerEvent): void => {
     if (!this.thresholdPointerActive) return;
+    if (
+      event &&
+      this.thresholdPointerId !== null &&
+      typeof event.pointerId === 'number' &&
+      event.pointerId !== this.thresholdPointerId
+    ) {
+      return;
+    }
     this.thresholdPointerActive = false;
+    this.thresholdPointerId = null;
     this.callbacks.onOperationEnd('threshold');
   };
 
@@ -194,15 +281,39 @@ export class AnalysisPanel {
   };
 
   private readonly onSquintPointerDown = (event: PointerEvent): void => {
-    if (this.squintPointerActive) return;
     if (event.pointerType === 'mouse' && event.button !== 0) return;
+    const pointerId = typeof event.pointerId === 'number' ? event.pointerId : null;
+    if (this.squintPointerActive) {
+      if (
+        event.isPrimary &&
+        this.squintPointerId !== null &&
+        pointerId !== null &&
+        pointerId !== this.squintPointerId
+      ) {
+        this.squintPointerActive = false;
+        this.squintPointerId = null;
+        this.callbacks.onOperationEnd('squint');
+      } else {
+        return;
+      }
+    }
     this.squintPointerActive = true;
+    this.squintPointerId = pointerId;
     this.callbacks.onOperationStart('squint');
   };
 
-  private readonly onSquintPointerEnd = (): void => {
+  private readonly onSquintPointerEnd = (event?: PointerEvent): void => {
     if (!this.squintPointerActive) return;
+    if (
+      event &&
+      this.squintPointerId !== null &&
+      typeof event.pointerId === 'number' &&
+      event.pointerId !== this.squintPointerId
+    ) {
+      return;
+    }
     this.squintPointerActive = false;
+    this.squintPointerId = null;
     this.callbacks.onOperationEnd('squint');
   };
 
@@ -226,15 +337,14 @@ export class AnalysisPanel {
     this.callbacks.onAnnounce('Анализ сброшен. Исходное изображение.');
   };
 
+  /** Завершает активный жест ползунка, даже если указатель отпустили вне элемента. */
+  private readonly onWindowPointerEnd = (event: PointerEvent): void => {
+    if (this.thresholdPointerActive) this.onThresholdPointerEnd(event);
+    if (this.squintPointerActive) this.onSquintPointerEnd(event);
+  };
+
   /** Сворачивание окна/потеря фокуса могут оборвать жест ползунка без pointerup. */
   private readonly onWindowBlur = (): void => {
-    if (this.thresholdPointerActive) {
-      this.thresholdPointerActive = false;
-      this.callbacks.onOperationEnd('threshold');
-    }
-    if (this.squintPointerActive) {
-      this.squintPointerActive = false;
-      this.callbacks.onOperationEnd('squint');
-    }
+    this.endActiveOperations();
   };
 }

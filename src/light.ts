@@ -174,7 +174,10 @@ export class LightPanel {
   private activeLamp: LampSlot;
   private activePointer: number | null = null;
   private heightPointerActive = false;
+  private heightPointerId: number | null = null;
   private brightnessPointerActive = false;
+  private brightnessPointerId: number | null = null;
+  private readonly cleanups: Array<() => void> = [];
 
   constructor(
     panel: HTMLElement,
@@ -187,50 +190,128 @@ export class LightPanel {
     this.activeLamp = activeLamp;
 
     const { orbit, height, brightness } = this.dom;
-    orbit.addEventListener('pointerdown', this.onOrbitPointerDown);
-    orbit.addEventListener('pointermove', this.onOrbitPointerMove);
-    orbit.addEventListener('pointerup', this.onOrbitPointerEnd);
-    orbit.addEventListener('pointercancel', this.onOrbitPointerEnd);
-    orbit.addEventListener('lostpointercapture', this.onOrbitLostCapture);
-    orbit.addEventListener('keydown', this.onOrbitKeyDown);
+    this.listen(orbit, 'pointerdown', this.onOrbitPointerDown);
+    this.listen(orbit, 'pointermove', this.onOrbitPointerMove);
+    this.listen(orbit, 'pointerup', this.onOrbitPointerEnd);
+    this.listen(orbit, 'pointercancel', this.onOrbitPointerEnd);
+    this.listen(orbit, 'lostpointercapture', this.onOrbitLostCapture);
+    this.listen(orbit, 'keydown', this.onOrbitKeyDown);
 
-    height.addEventListener('input', this.onHeightInput);
-    height.addEventListener('pointerdown', this.onHeightPointerDown);
-    height.addEventListener('pointerup', this.onHeightPointerEnd);
-    height.addEventListener('pointercancel', this.onHeightPointerEnd);
-    height.addEventListener('lostpointercapture', this.onHeightPointerEnd);
+    this.listen(height, 'input', this.onHeightInput);
+    this.listen(height, 'pointerdown', this.onHeightPointerDown);
+    this.listen(height, 'pointerup', this.onHeightPointerEnd);
+    this.listen(height, 'pointercancel', this.onHeightPointerEnd);
+    this.listen(height, 'lostpointercapture', this.onHeightPointerEnd);
 
-    brightness.addEventListener('input', this.onBrightnessInput);
-    brightness.addEventListener('pointerdown', this.onBrightnessPointerDown);
-    brightness.addEventListener('pointerup', this.onBrightnessPointerEnd);
-    brightness.addEventListener('pointercancel', this.onBrightnessPointerEnd);
-    brightness.addEventListener('lostpointercapture', this.onBrightnessPointerEnd);
+    this.listen(brightness, 'input', this.onBrightnessInput);
+    this.listen(brightness, 'pointerdown', this.onBrightnessPointerDown);
+    this.listen(brightness, 'pointerup', this.onBrightnessPointerEnd);
+    this.listen(brightness, 'pointercancel', this.onBrightnessPointerEnd);
+    this.listen(brightness, 'lostpointercapture', this.onBrightnessPointerEnd);
 
     for (const slot of LAMP_SLOTS) {
       const tile = this.dom.tiles[slot];
-      tile.select.addEventListener('click', () => this.onSelectLamp(slot));
-      tile.toggle.addEventListener('click', () => this.onToggleLamp(slot));
-      tile.remove?.addEventListener('click', () => this.onRemoveLamp(slot));
+      this.listen(tile.select, 'click', () => this.onSelectLamp(slot));
+      this.listen(tile.toggle, 'click', () => this.onToggleLamp(slot));
+      if (tile.remove) this.listen(tile.remove, 'click', () => this.onRemoveLamp(slot));
     }
-    this.dom.add.addEventListener('click', () => {
+    this.listen(this.dom.add, 'click', () => {
       this.callbacks.onAddLight();
       // Кнопка «Добавить свет» после третьей лампы скрывается — переводим фокус
       // на только что выбранную лампу, чтобы он не потерялся.
       this.focusActiveTile();
     });
     for (const button of this.dom.colorButtons) {
-      button.addEventListener('click', () => this.onColorClick(button));
+      this.listen(button, 'click', () => this.onColorClick(button));
     }
     // Системный выбор цвета может присылать много input-событий, пока художник
     // ведёт указатель в палитре. Слушаем только change: закрытие палитры — один
     // дискретный шаг истории и одна запись сцены.
-    this.dom.customColor.addEventListener('change', this.onCustomColorChange);
-    this.dom.typeSelect.addEventListener('change', this.onTypeChange);
-    this.dom.modifierSelect.addEventListener('change', this.onModifierChange);
-    this.dom.animation.addEventListener('click', () => this.callbacks.onAnimationToggle());
-    window.addEventListener('blur', this.onWindowBlur);
-    need<HTMLButtonElement>(panel, '#light-done').addEventListener('click', this.onDoneClick);
+    this.listen(this.dom.customColor, 'change', this.onCustomColorChange);
+    this.listen(this.dom.typeSelect, 'change', this.onTypeChange);
+    this.listen(this.dom.modifierSelect, 'change', this.onModifierChange);
+    this.listen(this.dom.animation, 'click', () => this.callbacks.onAnimationToggle());
+    // Отпускание указателя за пределами <input type="range"> (особенно в Safari/Firefox)
+    // ловим на window в фазе захвата, чтобы источник не залипал в activeSources.
+    this.listen(window, 'pointerup', this.onWindowPointerEnd, { capture: true });
+    this.listen(window, 'pointercancel', this.onWindowPointerEnd, { capture: true });
+    this.listen(window, 'blur', this.onWindowBlur);
+    this.listen(need<HTMLButtonElement>(panel, '#light-done'), 'click', this.onDoneClick);
     this.sync(initialState, activeLamp);
+  }
+
+  private listen<K extends keyof WindowEventMap>(
+    target: Window,
+    type: K,
+    listener: (event: WindowEventMap[K]) => void,
+    options?: boolean | AddEventListenerOptions,
+  ): void;
+  private listen<K extends keyof HTMLElementEventMap>(
+    target: HTMLElement,
+    type: K,
+    listener: (event: HTMLElementEventMap[K]) => void,
+    options?: boolean | AddEventListenerOptions,
+  ): void;
+  private listen<K extends keyof SVGElementEventMap>(
+    target: SVGElement,
+    type: K,
+    listener: (event: SVGElementEventMap[K]) => void,
+    options?: boolean | AddEventListenerOptions,
+  ): void;
+  private listen(
+    target: EventTarget,
+    type: string,
+    listener: EventListener,
+    options?: boolean | AddEventListenerOptions,
+  ): void;
+  private listen(
+    target: EventTarget,
+    type: string,
+    listener: (...args: never[]) => void,
+    options?: boolean | AddEventListenerOptions,
+  ): void {
+    const fn = listener as EventListener;
+    if (options === undefined) {
+      target.addEventListener(type, fn);
+      this.cleanups.push(() => target.removeEventListener(type, fn));
+    } else {
+      target.addEventListener(type, fn, options);
+      this.cleanups.push(() => target.removeEventListener(type, fn, options));
+    }
+  }
+
+  /** Завершает все незакрытые непрерывные операции панели (схема, ползунки). */
+  endActiveOperations(): void {
+    if (this.activePointer !== null) {
+      const pointerId = this.activePointer;
+      this.activePointer = null;
+      try {
+        if (this.dom.orbit.hasPointerCapture?.(pointerId)) {
+          this.dom.orbit.releasePointerCapture?.(pointerId);
+        }
+      } catch {
+        // Указатель уже отпущен браузером.
+      }
+      this.callbacks.onOperationEnd('orbit');
+    }
+    if (this.heightPointerActive) {
+      this.heightPointerActive = false;
+      this.heightPointerId = null;
+      this.callbacks.onOperationEnd('height');
+    }
+    if (this.brightnessPointerActive) {
+      this.brightnessPointerActive = false;
+      this.brightnessPointerId = null;
+      this.callbacks.onOperationEnd('brightness');
+    }
+  }
+
+  /** Снимает все слушатели панели и закрывает активные непрерывные операции. */
+  dispose(): void {
+    this.endActiveOperations();
+    while (this.cleanups.length > 0) {
+      this.cleanups.pop()?.();
+    }
   }
 
   /**
@@ -412,47 +493,92 @@ export class LightPanel {
   /* --- Ползунок высоты: весь жест от касания до отпускания — одна операция. --- */
 
   private readonly onHeightPointerDown = (event: PointerEvent): void => {
-    if (this.heightPointerActive) return;
     if (event.pointerType === 'mouse' && event.button !== 0) return;
+    const pointerId = typeof event.pointerId === 'number' ? event.pointerId : null;
+    if (this.heightPointerActive) {
+      if (event.isPrimary && this.heightPointerId !== null && pointerId !== null && pointerId !== this.heightPointerId) {
+        this.heightPointerActive = false;
+        this.heightPointerId = null;
+        this.callbacks.onOperationEnd('height');
+      } else {
+        return;
+      }
+    }
     this.heightPointerActive = true;
+    this.heightPointerId = pointerId;
     this.callbacks.onOperationStart('height');
   };
 
-  private readonly onHeightPointerEnd = (): void => {
+  private readonly onHeightPointerEnd = (event?: PointerEvent): void => {
     if (!this.heightPointerActive) return;
+    if (
+      event &&
+      this.heightPointerId !== null &&
+      typeof event.pointerId === 'number' &&
+      event.pointerId !== this.heightPointerId
+    ) {
+      return;
+    }
     this.heightPointerActive = false;
+    this.heightPointerId = null;
     this.callbacks.onOperationEnd('height');
   };
 
   /* --- Ползунок яркости: такой же непрерывный шаг истории. --- */
 
   private readonly onBrightnessPointerDown = (event: PointerEvent): void => {
-    if (this.brightnessPointerActive) return;
     if (event.pointerType === 'mouse' && event.button !== 0) return;
+    const pointerId = typeof event.pointerId === 'number' ? event.pointerId : null;
+    if (this.brightnessPointerActive) {
+      if (
+        event.isPrimary &&
+        this.brightnessPointerId !== null &&
+        pointerId !== null &&
+        pointerId !== this.brightnessPointerId
+      ) {
+        this.brightnessPointerActive = false;
+        this.brightnessPointerId = null;
+        this.callbacks.onOperationEnd('brightness');
+      } else {
+        return;
+      }
+    }
     this.brightnessPointerActive = true;
+    this.brightnessPointerId = pointerId;
     this.callbacks.onOperationStart('brightness');
   };
 
-  private readonly onBrightnessPointerEnd = (): void => {
+  private readonly onBrightnessPointerEnd = (event?: PointerEvent): void => {
     if (!this.brightnessPointerActive) return;
+    if (
+      event &&
+      this.brightnessPointerId !== null &&
+      typeof event.pointerId === 'number' &&
+      event.pointerId !== this.brightnessPointerId
+    ) {
+      return;
+    }
     this.brightnessPointerActive = false;
+    this.brightnessPointerId = null;
     this.callbacks.onOperationEnd('brightness');
+  };
+
+  /** Завершает активный жест ползунка/схемы, даже если указатель отпустили вне элемента. */
+  private readonly onWindowPointerEnd = (event: PointerEvent): void => {
+    if (this.activePointer !== null && event.pointerId === this.activePointer) {
+      this.onOrbitPointerEnd(event);
+    }
+    if (this.heightPointerActive) {
+      this.onHeightPointerEnd(event);
+    }
+    if (this.brightnessPointerActive) {
+      this.onBrightnessPointerEnd(event);
+    }
   };
 
   /** Сворачивание окна/потеря фокуса могут оборвать жест без pointerup. */
   private readonly onWindowBlur = (): void => {
-    if (this.activePointer !== null) {
-      this.activePointer = null;
-      this.callbacks.onOperationEnd('orbit');
-    }
-    if (this.heightPointerActive) {
-      this.heightPointerActive = false;
-      this.callbacks.onOperationEnd('height');
-    }
-    if (this.brightnessPointerActive) {
-      this.brightnessPointerActive = false;
-      this.callbacks.onOperationEnd('brightness');
-    }
+    this.endActiveOperations();
   };
 
   private moveOrbitTo(event: PointerEvent): void {

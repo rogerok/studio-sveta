@@ -31,6 +31,13 @@ import {
 } from './state';
 
 export type SceneTab = 'model' | 'backdrop' | 'surface';
+export type ScenePickerKind = 'backdrop' | 'surface';
+/** Уникальные ключи непрерывной операции для каждого пикера цвета. */
+export type ScenePickerOperationKind = 'backdrop-picker' | 'surface-picker';
+
+function pickerOperationKind(kind: ScenePickerKind): ScenePickerOperationKind {
+  return kind === 'backdrop' ? 'backdrop-picker' : 'surface-picker';
+}
 
 export interface ScenePanelCallbacks {
   /** Актуальное состояние прямо сейчас (панель не хранит свою копию для вычислений). */
@@ -38,8 +45,8 @@ export interface ScenePanelCallbacks {
   /** Новое состояние и необязательный текст озвучки для VoiceOver. */
   onChange(next: SceneState, announcement?: string): void;
   /** Начало/конец непрерывной операции выбора цвета пикером (один шаг истории). */
-  onOperationStart(kind: 'picker'): void;
-  onOperationEnd(kind: 'picker'): void;
+  onOperationStart(kind: ScenePickerOperationKind): void;
+  onOperationEnd(kind: ScenePickerOperationKind): void;
   /** Нажата кнопка «Готово». */
   onClose(): void;
   /** Активная вкладка изменилась (только интерфейс, не история и не сохранение). */
@@ -149,6 +156,7 @@ export class ScenePanel {
   private paletteSurfaceId: SurfaceId | null = null;
   private backdropPickerActive = false;
   private surfacePickerActive = false;
+  private readonly cleanups: Array<() => void> = [];
 
   constructor(panel: HTMLElement, initialState: SceneState, callbacks: ScenePanelCallbacks) {
     this.callbacks = callbacks;
@@ -221,48 +229,93 @@ export class ScenePanel {
 
     /* --- Вкладки: клик и клавиатура (стрелки/Home/End, roving tabindex). --- */
     for (const tab of tabs) {
-      tab.addEventListener('click', () => {
+      this.listen(tab, 'click', () => {
         const value = tab.dataset.sceneTab;
         if (isTab(value)) this.setTab(value);
       });
     }
     const tablist = need<HTMLElement>(panel, '.scene-tabs');
-    tablist.addEventListener('keydown', this.onTabListKeyDown);
+    this.listen(tablist, 'keydown', this.onTabListKeyDown);
 
     /* --- Карточки выбора. --- */
     for (const card of backdropCards) {
-      card.addEventListener('click', () => this.onBackdropCard(card));
+      this.listen(card, 'click', () => this.onBackdropCard(card));
     }
     for (const card of surfaceCards) {
-      card.addEventListener('click', () => this.onSurfaceCard(card));
+      this.listen(card, 'click', () => this.onSurfaceCard(card));
     }
 
     /* --- Палитры (события делегированы контейнерам — кнопки пересоздаются). --- */
-    this.dom.backdropColor.palette.addEventListener('click', (event) => {
+    this.listen(this.dom.backdropColor.palette, 'click', (event) => {
       const target = (event.target as Element | null)?.closest<HTMLButtonElement>('button[data-backdrop-color]');
       const hex = target?.dataset.backdropColor;
       if (!hex) return;
+      this.endPicker('backdrop');
       const state = this.callbacks.getState();
       const next = withBackdropColor(state, hex);
       if (next !== state) this.callbacks.onChange(next, `Цвет фона: ${colorName(hex)}, ${hex}.`);
     });
-    this.dom.surfaceColor.palette.addEventListener('click', (event) => {
+    this.listen(this.dom.surfaceColor.palette, 'click', (event) => {
       const target = (event.target as Element | null)?.closest<HTMLButtonElement>('button[data-surface-color]');
       const hex = target?.dataset.surfaceColor;
       if (!hex) return;
+      this.endPicker('surface');
       const state = this.callbacks.getState();
       const next = withSurfaceColor(state, hex);
       if (next !== state) this.callbacks.onChange(next, `Цвет поверхности: ${colorName(hex)}, ${hex}.`);
     });
 
-    /* --- Свой цвет: input — живое обновление сцены, change — один шаг истории. --- */
+    /* --- Свой цвет: input — живое обновление сцены, change/cancel/blur — один шаг истории. --- */
     this.bindPicker('backdrop', this.dom.backdropColor.picker);
     this.bindPicker('surface', this.dom.surfaceColor.picker);
+    this.listen(window, 'blur', this.onWindowBlur);
 
-    need<HTMLButtonElement>(panel, '#model-done').addEventListener('click', () => this.callbacks.onClose());
+    this.listen(need<HTMLButtonElement>(panel, '#model-done'), 'click', () => this.callbacks.onClose());
 
     this.setTab(this.currentTab, false, false);
     this.sync(initialState);
+  }
+
+  private listen<K extends keyof WindowEventMap>(
+    target: Window,
+    type: K,
+    listener: (event: WindowEventMap[K]) => void,
+    options?: boolean | AddEventListenerOptions,
+  ): void;
+  private listen<K extends keyof HTMLElementEventMap>(
+    target: HTMLElement,
+    type: K,
+    listener: (event: HTMLElementEventMap[K]) => void,
+    options?: boolean | AddEventListenerOptions,
+  ): void;
+  private listen(
+    target: EventTarget,
+    type: string,
+    listener: EventListener,
+    options?: boolean | AddEventListenerOptions,
+  ): void;
+  private listen(
+    target: EventTarget,
+    type: string,
+    listener: (...args: never[]) => void,
+    options?: boolean | AddEventListenerOptions,
+  ): void {
+    const fn = listener as EventListener;
+    if (options === undefined) {
+      target.addEventListener(type, fn);
+      this.cleanups.push(() => target.removeEventListener(type, fn));
+    } else {
+      target.addEventListener(type, fn, options);
+      this.cleanups.push(() => target.removeEventListener(type, fn, options));
+    }
+  }
+
+  /** Снимает все слушатели панели и завершает незакрытые операции пикеров. */
+  dispose(): void {
+    this.endAllPickers();
+    while (this.cleanups.length > 0) {
+      this.cleanups.pop()?.();
+    }
   }
 
   /** Активная сейчас вкладка панели. */
@@ -275,6 +328,10 @@ export class ScenePanel {
    * true переводит фокус на кнопку вкладки — для стрелок и Home/End.
    */
   setTab(tab: SceneTab, focus = false, notify = true): void {
+    if (this.currentTab !== tab) {
+      if (this.currentTab === 'backdrop') this.endPicker('backdrop');
+      else if (this.currentTab === 'surface') this.endPicker('surface');
+    }
     this.currentTab = tab;
     for (const button of this.dom.tabs) {
       const value = button.dataset.sceneTab;
@@ -319,6 +376,7 @@ export class ScenePanel {
   };
 
   private onBackdropCard(card: HTMLButtonElement): void {
+    this.endPicker('backdrop');
     const value = card.dataset.backdrop;
     const state = this.callbacks.getState();
     if (value === 'none') {
@@ -333,6 +391,7 @@ export class ScenePanel {
   }
 
   private onSurfaceCard(card: HTMLButtonElement): void {
+    this.endPicker('surface');
     const value = card.dataset.surface;
     const state = this.callbacks.getState();
     if (value === 'none') {
@@ -346,7 +405,7 @@ export class ScenePanel {
     this.callbacks.onChange(next, `Поверхность: ${getSurface(value).name}.`);
   }
 
-  private bindPicker(kind: 'backdrop' | 'surface', picker: HTMLInputElement): void {
+  private bindPicker(kind: ScenePickerKind, picker: HTMLInputElement): void {
     const apply = (announce: boolean): void => {
       const state = this.callbacks.getState();
       const next = kind === 'backdrop' ? withBackdropColor(state, picker.value) : withSurfaceColor(state, picker.value);
@@ -356,35 +415,47 @@ export class ScenePanel {
         : undefined;
       this.callbacks.onChange(next, message);
     };
-    picker.addEventListener('input', () => {
+    this.listen(picker, 'input', () => {
       const active = kind === 'backdrop' ? this.backdropPickerActive : this.surfacePickerActive;
       if (!active) {
         if (kind === 'backdrop') this.backdropPickerActive = true;
         else this.surfacePickerActive = true;
-        this.callbacks.onOperationStart('picker');
+        this.callbacks.onOperationStart(pickerOperationKind(kind));
       }
       apply(false);
     });
-    picker.addEventListener('change', () => {
+    this.listen(picker, 'change', () => {
       apply(true);
+      this.endPicker(kind);
+    });
+    // Закрытие системного пикера без change (Escape в Safari/Chromium или уход фокуса)
+    // тоже должно завершать операцию, иначе источник залипает в activeSources.
+    this.listen(picker, 'cancel', () => {
+      this.endPicker(kind);
+    });
+    this.listen(picker, 'blur', () => {
       this.endPicker(kind);
     });
   }
 
-  /** Закрывает непрерывную операцию пикера (change, закрытие панели, отмена). */
-  endPicker(kind: 'backdrop' | 'surface'): void {
+  /** Закрывает непрерывную операцию пикера (change, cancel, blur, закрытие панели). */
+  endPicker(kind: ScenePickerKind): void {
     const active = kind === 'backdrop' ? this.backdropPickerActive : this.surfacePickerActive;
     if (!active) return;
     if (kind === 'backdrop') this.backdropPickerActive = false;
     else this.surfacePickerActive = false;
-    this.callbacks.onOperationEnd('picker');
+    this.callbacks.onOperationEnd(pickerOperationKind(kind));
   }
 
-  /** Закрыть обе операции пикеров (вызывается main.ts при закрытии панели/ошибке). */
+  /** Закрыть обе операции пикеров (вызывается main.ts при закрытии панели/ошибке и при blur окна). */
   endAllPickers(): void {
     this.endPicker('backdrop');
     this.endPicker('surface');
   }
+
+  private readonly onWindowBlur = (): void => {
+    this.endAllPickers();
+  };
 
   /** Кнопки палитры для выбранной записи; пересоздаются только при смене записи. */
   private renderPalette(
