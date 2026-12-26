@@ -4514,3 +4514,97 @@ input {
     transition: none;
   }
 }
+
+/* ------------------------------------------------------------------ */
+/* Производительность на iPad Safari и мобильных: без blur поверх GL  */
+/* ------------------------------------------------------------------ */
+/* В WebKit композиция нескольких слоёв backdrop-filter: blur(...)    */
+/* поверх живого WebGL <canvas> вызывает GPU readback на каждом кадре */
+/* вращения или анимации света. На сенсорных устройствах (включая     */
+/* iPad с Magic Keyboard/трекпадом: any-pointer: coarse) и в          */
+/* телефонной раскладке заменяем размытие на плотный графитовый фон.  */
+/* Обёртка :where(.app[data-phone="true"]) сохраняет специфичность    */
+/* (0, 1, 0), поэтому состояния выше уровнем (.undo-button:disabled,  */
+/* .analysis-trigger[aria-expanded="true"], :hover) не перебиваются.  */
+
+@media (any-pointer: coarse), (hover: none) {
+  .hint,
+  .pill-button,
+  .light-trigger,
+  .toast,
+  .save-notice,
+  .light-panel,
+  .model-panel,
+  .analysis-panel {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .hint {
+    border-color: rgba(255, 255, 255, 0.12);
+    background: rgba(24, 27, 32, 0.94);
+  }
+
+  .pill-button,
+  .light-trigger {
+    border-color: rgba(255, 255, 255, 0.14);
+    background: rgba(25, 28, 33, 0.95);
+  }
+
+  .toast {
+    border-color: rgba(255, 255, 255, 0.12);
+    background: rgba(24, 27, 32, 0.95);
+  }
+
+  .save-notice {
+    border-color: rgba(255, 255, 255, 0.12);
+    background: rgba(24, 27, 32, 0.96);
+  }
+
+  .light-panel,
+  .model-panel,
+  .analysis-panel {
+    border-color: rgba(255, 255, 255, 0.11);
+    background: linear-gradient(180deg, rgba(35, 39, 46, 0.985) 0%, rgba(25, 28, 33, 0.99) 100%);
+  }
+}
+
+:where(.app[data-phone="true"]) .hint,
+:where(.app[data-phone="true"]) .pill-button,
+:where(.app[data-phone="true"]) .light-trigger,
+:where(.app[data-phone="true"]) .toast,
+:where(.app[data-phone="true"]) .save-notice,
+:where(.app[data-phone="true"]) .light-panel,
+:where(.app[data-phone="true"]) .model-panel,
+:where(.app[data-phone="true"]) .analysis-panel {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+:where(.app[data-phone="true"]) .hint {
+  border-color: rgba(255, 255, 255, 0.12);
+  background: rgba(24, 27, 32, 0.94);
+}
+
+:where(.app[data-phone="true"]) .pill-button,
+:where(.app[data-phone="true"]) .light-trigger {
+  border-color: rgba(255, 255, 255, 0.14);
+  background: rgba(25, 28, 33, 0.95);
+}
+
+:where(.app[data-phone="true"]) .toast {
+  border-color: rgba(255, 255, 255, 0.12);
+  background: rgba(24, 27, 32, 0.95);
+}
+
+:where(.app[data-phone="true"]) .save-notice {
+  border-color: rgba(255, 255, 255, 0.12);
+  background: rgba(24, 27, 32, 0.96);
+}
+
+:where(.app[data-phone="true"]) .light-panel,
+:where(.app[data-phone="true"]) .model-panel,
+:where(.app[data-phone="true"]) .analysis-panel {
+  border-color: rgba(255, 255, 255, 0.11);
+  background: linear-gradient(180deg, rgba(35, 39, 46, 0.985) 0%, rgba(25, 28, 33, 0.99) 100%);
+}
