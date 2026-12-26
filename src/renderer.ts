@@ -37,6 +37,7 @@ import {
 } from './environmentMath';
 import { createCycloramaGeometry, createSurfaceGeometry } from './environmentStage';
 import {
+  DEFAULT_MAX_CACHED_FAMILIES,
   EnvironmentMaterialLibrary,
   TEXTURE_SIZE,
   TEXTURE_SIZE_LOW,
@@ -49,8 +50,9 @@ import { resolveLampOptics } from './lightTypes';
 import {
   fitAnalysisTargetSize,
   prefersTouchQuality,
+  probeAnalysisTargetProfile,
   qualityFor,
-  resolveAnalysisTargetProfile,
+  type AnalysisTargetProfile,
   type SceneQuality,
 } from './quality';
 import {
@@ -342,6 +344,43 @@ void main() {
 
 export type SceneErrorKind = 'webgl' | 'model';
 
+/** Трекер уже освобождённых текстур и ImageBitmap в пределах одного сброса GLB/материала. */
+export interface MaterialDisposeTracker {
+  readonly textures: Set<THREE.Texture>;
+  readonly images: Set<object>;
+}
+
+/**
+ * Освобождает все текстуры импортированного материала (включая явный
+ * `ImageBitmap.close()` для декодированных картинок GLB в Safari) и сам
+ * материал. Общий `tracker` защищает от повторного `dispose()` / `close()`,
+ * когда один ORM-атлас или один `ImageBitmap` используется в нескольких слотах
+ * (например, `roughnessMap` + `metalnessMap`) или материалах модели.
+ */
+export function disposeMaterialWithTextures(
+  material: THREE.Material,
+  tracker: MaterialDisposeTracker = { textures: new Set(), images: new Set() },
+): void {
+  for (const value of Object.values(material)) {
+    if (!value || (value as THREE.Texture).isTexture !== true) continue;
+    const texture = value as THREE.Texture;
+    if (tracker.textures.has(texture)) continue;
+    tracker.textures.add(texture);
+    const image = texture.image as { close?: unknown } | null | undefined;
+    texture.dispose();
+    if (
+      image &&
+      typeof image === 'object' &&
+      typeof image.close === 'function' &&
+      !tracker.images.has(image)
+    ) {
+      tracker.images.add(image);
+      (image as ImageBitmap).close();
+    }
+  }
+  material.dispose();
+}
+
 export interface StudioSceneCallbacks {
   /** Первый кадр с загруженной моделью действительно отрисован. */
   onReady(): void;
@@ -432,6 +471,8 @@ export class StudioScene {
   });
   /** Пиксель для gl.readPixels 1×1 (не создаёт мишеней и буферов на каждый замер). */
   private readonly sampledPixel = new Uint8Array(4);
+  /** Подтверждённый формат и число выборок MSAA для мишеней «Анализа». */
+  private readonly analysisTargetProfile: AnalysisTargetProfile;
   /** Мишень сцены в линейном HDR (полный буфер холста) и две мишени размытия. */
   private readonly analysisSceneTarget: THREE.WebGLRenderTarget;
   private readonly analysisBlurA: THREE.WebGLRenderTarget;
@@ -512,23 +553,15 @@ export class StudioScene {
     // VSM и без предупреждений о PCFSoftShadowMap в three r187.
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
 
-    // D-08: half-float и MSAA мишеней включаются только после проверки
-    // возможностей GPU. Без EXT_color_buffer_half_float/float — 8-битные
-    // мишени без MSAA, иначе «Анализ» на старом устройстве дал бы чёрный кадр.
+    // D-08 / #13: half-float и MSAA мишеней включаются только после проверки
+    // возможностей GPU именно для RGBA16F (getInternalformatParameter + проба
+    // полноты FBO через checkFramebufferStatus), а не по общему MAX_SAMPLES.
+    // Без поддержки — откат к samples: 0 или 8-битным мишеням без чёрного кадра.
     const gl = this.renderer.getContext() as WebGL2RenderingContext;
-    let halfFloatSupported = false;
-    let maxSamples = 0;
-    try {
-      halfFloatSupported =
-        gl.getExtension('EXT_color_buffer_half_float') !== null ||
-        gl.getExtension('EXT_color_buffer_float') !== null;
-      maxSamples = Number(gl.getParameter(gl.MAX_SAMPLES));
-    } catch {
-      halfFloatSupported = false;
-      maxSamples = 0;
-    }
-    const targetProfile = resolveAnalysisTargetProfile(halfFloatSupported, maxSamples, this.quality);
-    const analysisType = targetProfile.halfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType;
+    this.analysisTargetProfile = probeAnalysisTargetProfile(gl, this.quality);
+    const analysisType = this.analysisTargetProfile.halfFloat
+      ? THREE.HalfFloatType
+      : THREE.UnsignedByteType;
 
     // Режим «Анализ»: сцена идёт в линейную мишень (half-float или 8-битный
     // fallback), затем blur- и финальный проходы. Полноэкранный проход не
@@ -538,8 +571,8 @@ export class StudioScene {
       format: THREE.RGBAFormat,
       depthBuffer: true,
       stencilBuffer: false,
-      // MSAA только при подтверждённом MAX_SAMPLES ≥ 4 и включённом профиле качества.
-      samples: targetProfile.samples,
+      // MSAA только при подтверждённой поддержке RGBA16F и полноте MSAA FBO.
+      samples: this.analysisTargetProfile.samples,
     });
     this.analysisBlurA = new THREE.WebGLRenderTarget(1, 1, {
       type: analysisType,
@@ -698,10 +731,15 @@ export class StudioScene {
     this.scene.add(this.ambient);
 
     // Окружение (этап 7): материалы с процедурными картами; размер карт следует
-    // профилю качества (512² на компьютере, 256² на сенсорном iPad).
+    // профилю качества (512² на компьютере, 256² на сенсорном iPad). При
+    // освобождении слота синхронно удаляем материал из suppressedDithering (#10).
     this.envMaterials = new EnvironmentMaterialLibrary(
       this.quality.shadowMapSize >= 2048 ? TEXTURE_SIZE : TEXTURE_SIZE_LOW,
       Math.min(8, this.renderer.capabilities.getMaxAnisotropy()),
+      DEFAULT_MAX_CACHED_FAMILIES,
+      (material) => {
+        this.suppressedDithering.delete(material);
+      },
     );
     this.envGroup.name = 'Environment';
     this.scene.add(this.envGroup);
@@ -825,7 +863,12 @@ export class StudioScene {
     const wasActive = this.analysisActive;
     this.analysis = next;
     this.analysisActive = active;
-    if (!active && wasActive) this.restoreSceneDithering();
+    if (!active) {
+      if (wasActive) this.restoreSceneDithering();
+      this.releaseAnalysisTargets();
+    } else if (next.squint <= 0) {
+      this.releaseAnalysisBlurTargets();
+    }
     this.syncLampMarkersVisibility();
     this.requestRender();
   }
@@ -840,6 +883,7 @@ export class StudioScene {
     const next: CompositionSettings = { ...settings };
     const wasSilhouette = this.composition.silhouette;
     this.composition = next;
+    if (next.silhouette) this.releaseAnalysisTargets();
     this.syncLampMarkersVisibility();
     if (wasSilhouette !== next.silhouette) this.requestRender();
   }
@@ -1010,6 +1054,8 @@ export class StudioScene {
 
     const keepOriginalMaterials = info.material === 'original';
     const originalMaterials = new Set<THREE.Material>();
+    const replacedMaterials = new Set<THREE.Material>();
+    const replaceTracker: MaterialDisposeTracker = { textures: new Set(), images: new Set() };
     for (const mesh of meshes) {
       const imported = mesh.material;
       if (keepOriginalMaterials) {
@@ -1023,7 +1069,9 @@ export class StudioScene {
         mesh.material = this.plaster;
         const materials = Array.isArray(imported) ? imported : [imported];
         for (const material of materials) {
-          if (material && material !== this.plaster) this.disposeMaterial(material);
+          if (!material || material === this.plaster || replacedMaterials.has(material)) continue;
+          replacedMaterials.add(material);
+          this.disposeMaterial(material, replaceTracker);
         }
       }
       mesh.castShadow = true;
@@ -1037,8 +1085,9 @@ export class StudioScene {
       group: wrapper,
       restBounds,
       dispose: () => {
+        const tracker: MaterialDisposeTracker = { textures: new Set(), images: new Set() };
         for (const mesh of meshes) mesh.geometry.dispose();
-        for (const material of originalMaterials) this.disposeMaterial(material);
+        for (const material of originalMaterials) this.disposeMaterial(material, tracker);
       },
     };
   }
@@ -1063,28 +1112,31 @@ export class StudioScene {
 
   /** Освобождает геометрию и материалы загруженного GLB, который уже не понадобился. */
   private disposeImported(gltf: GLTF): void {
+    const disposedMaterials = new Set<THREE.Material>();
+    const tracker: MaterialDisposeTracker = { textures: new Set(), images: new Set() };
     gltf.scene.traverse((object) => {
       const mesh = object as THREE.Mesh;
       if (mesh.isMesh !== true) return;
       mesh.geometry?.dispose();
       const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
       for (const material of materials) {
-        if (material && material !== this.plaster) this.disposeMaterial(material);
+        if (!material || material === this.plaster || disposedMaterials.has(material)) continue;
+        disposedMaterials.add(material);
+        this.disposeMaterial(material, tracker);
       }
     });
   }
 
   /**
-   * Освобождает импортированный материал GLB вместе с его картами (у сканов
-   * может быть карта нормалей и др.): без dispose текстур GPU-память осталась бы
-   * висеть, даже когда материал уже заменён общим гипсом. Общий `plaster` сюда
-   * не попадает — его освобождает только dispose() всей сцены.
+   * Освобождает импортированный материал GLB вместе с его картами и `ImageBitmap`
+   * (у сканов и фруктов могут быть текстуры и декодированные битмапы): без
+   * явного `dispose()`/`close()` память GPU и WebKit осталась бы висеть. Также
+   * синхронно удаляет материал из `suppressedDithering` (#10). Общий `plaster`
+   * сюда не попадает — его освобождает только dispose() всей сцены.
    */
-  private disposeMaterial(material: THREE.Material): void {
-    for (const value of Object.values(material)) {
-      if (value && (value as THREE.Texture).isTexture === true) (value as THREE.Texture).dispose();
-    }
-    material.dispose();
+  private disposeMaterial(material: THREE.Material, tracker?: MaterialDisposeTracker): void {
+    this.suppressedDithering.delete(material);
+    disposeMaterialWithTextures(material, tracker);
   }
 
   /** Куб и шар: точные примитивы Three.js, тот же матовый гипс и настоящие тени. */
@@ -1373,10 +1425,32 @@ export class StudioScene {
       LOOK.spotIntensity * LOOK.bounceFactor * (primary.intensity / 100) * optics.intensityFactor;
   }
 
-  /** Гасит прожектор и его мягкое заполнение. */
+  /**
+   * Освобождает GPU-карты теней прожектора и сбрасывает ссылки в null (#11).
+   * При повторном включении/добавлении лампы `hasMissingShadowMap` увидит
+   * `shadow.map === null`, выставит `shadowMap.needsUpdate = true`, и Three.js
+   * автоматически пересоздаст карту теней.
+   */
+  private disposeShadowMap(spot: THREE.SpotLight): void {
+    if (spot.shadow.map) {
+      spot.shadow.map.depthTexture?.dispose();
+      spot.shadow.map.depthTexture = null;
+      spot.shadow.map.dispose();
+      spot.shadow.map = null;
+    }
+    if (spot.shadow.mapPass) {
+      spot.shadow.mapPass.depthTexture?.dispose();
+      spot.shadow.mapPass.depthTexture = null;
+      spot.shadow.mapPass.dispose();
+      spot.shadow.mapPass = null;
+    }
+  }
+
+  /** Гасит прожектор, освобождает его карту теней и выключает мягкое заполнение. */
   private disableLamp(spot: THREE.SpotLight, diffusion: THREE.RectAreaLight): void {
     spot.visible = false;
     spot.castShadow = false;
+    this.disposeShadowMap(spot);
     diffusion.visible = false;
     diffusion.intensity = 0;
   }
@@ -1390,6 +1464,7 @@ export class StudioScene {
     const on = lamp.enabled && lamp.intensity > 0;
     spot.visible = on;
     spot.castShadow = on;
+    if (!on) this.disposeShadowMap(spot);
     const optics = resolveLampOptics(lamp.type, lamp.modifier);
     const colorHex = resolveLightColorHex(lamp.color);
     const basePower = LOOK.spotIntensity * (lamp.intensity / 100);
@@ -1544,6 +1619,40 @@ export class StudioScene {
     }
   }
 
+  /** Сжимает рендер-мишень до 1×1, немедленно освобождая её GPU-буферы (`setSize` вызывает `dispose`). */
+  private shrinkRenderTarget(target: THREE.WebGLRenderTarget): void {
+    if (target.width !== 1 || target.height !== 1) {
+      target.setSize(1, 1);
+    }
+  }
+
+  /** Освобождает неиспользуемые ступени каскада 2×2 начиная с `fromLevel` (#11). */
+  private releaseUnusedAnalysisDownTargets(fromLevel = 0): void {
+    const start = Math.max(0, fromLevel);
+    for (let i = start; i < this.analysisDownTargets.length; i += 1) {
+      this.shrinkRenderTarget(this.analysisDownTargets[i]!);
+    }
+    if (start === 0) {
+      this.analysisDownsampleMaterial.uniforms.uTexture.value = null;
+    }
+  }
+
+  /** Освобождает мишени размытия «Прищура» и весь каскад уменьшения 2×2 (#11). */
+  private releaseAnalysisBlurTargets(): void {
+    this.shrinkRenderTarget(this.analysisBlurA);
+    this.shrinkRenderTarget(this.analysisBlurB);
+    this.analysisBlurMaterial.uniforms.uTexture.value = null;
+    this.releaseUnusedAnalysisDownTargets(0);
+  }
+
+  /** Освобождает все 9 рендер-мишеней цепочки «Анализа» (сжимает до 1×1) (#11). */
+  private releaseAnalysisTargets(): void {
+    this.shrinkRenderTarget(this.analysisSceneTarget);
+    this.releaseAnalysisBlurTargets();
+    this.analysisFinalMaterial.uniforms.uTexture.value = null;
+    this.analysisFinalMaterial.uniforms.uAlphaTexture.value = null;
+  }
+
   /**
    * Рисует сцену в текущий буфер рендерера. Без активного анализа это прежний
    * прямой путь (один render в холст). С активным анализом — мишень, при
@@ -1556,6 +1665,7 @@ export class StudioScene {
     }
     if (!this.analysisActive) {
       this.restoreSceneDithering();
+      this.releaseAnalysisTargets();
       this.renderLitScene(camera, null);
       return;
     }
@@ -1591,10 +1701,14 @@ export class StudioScene {
 
   private renderAnalysisToCanvas(camera: THREE.Camera): void {
     const size = this.renderer.getDrawingBufferSize(this.analysisDrawingSize);
-    // D-08: пиксельный бюджет мишени. На очень больших буферах сцена анализа
-    // рендерится в уменьшенную мишень и растягивается финальным проходом;
-    // при обычных размерах (включая PNG 2360×2360) размеры не меняются.
-    const target = fitAnalysisTargetSize(size.x, size.y);
+    // D-08 / #11: пиксельный бюджет мишени с учётом MSAA и сенсорного профиля.
+    // На очень больших буферах (4K DPR 2 с 4×MSAA) и на iPad при крупном экспорте
+    // сцена анализа рендерится в мишень в рамках VRAM-бюджета и растягивается
+    // финальным проходом; обычные экранные размеры и десктопный PNG 2360² не меняются.
+    const target = fitAnalysisTargetSize(size.x, size.y, {
+      profile: this.analysisTargetProfile,
+      quality: this.quality,
+    });
     const width = target.width;
     const height = target.height;
     const settings = this.analysis;
@@ -1640,6 +1754,8 @@ export class StudioScene {
       // Сколько раз уменьшаем мишень вдвое (divisor — степень двойки).
       let levels = 0;
       for (let rest = divisor; rest > 1; rest /= 2) levels += 1;
+      // Сразу освобождаем ступени каскада, которые при текущем прищуре не нужны (#11).
+      this.releaseUnusedAnalysisDownTargets(levels);
       // Каскад 2×2: каждая ступень усредняет предыдущую мишень, поэтому к
       // размытию остаётся только честная гауссиана σTarget на уменьшенной сетке.
       // Раньше выборки на уменьшенной мишени шли с шагом в divisor исходных
@@ -1669,6 +1785,8 @@ export class StudioScene {
       }
       if (this.analysisBlurA.width !== blurWidth || this.analysisBlurA.height !== blurHeight) {
         this.analysisBlurA.setSize(blurWidth, blurHeight);
+      }
+      if (this.analysisBlurB.width !== blurWidth || this.analysisBlurB.height !== blurHeight) {
         this.analysisBlurB.setSize(blurWidth, blurHeight);
       }
       const uniforms = this.analysisBlurMaterial.uniforms;
@@ -1688,6 +1806,9 @@ export class StudioScene {
       this.renderer.render(this.analysisPostScene, this.analysisPostCamera);
 
       source = this.analysisBlurB.texture;
+    } else {
+      // Без прищура blur- и downsample-мишени не нужны: сжимаем до 1×1 (#11).
+      this.releaseAnalysisBlurTargets();
     }
 
     const finalUniforms = this.analysisFinalMaterial.uniforms;
@@ -1831,7 +1952,9 @@ export class StudioScene {
     // перед перерисовкой экранного кадра.
     const markersWereVisible = this.lampMarkersGroup.visible;
     const analysisWasActive = this.analysisActive;
-    if (tone === 'on') this.analysisActive = true;
+    // #11: в «Оригинале» (без тонального режима, прищура и зеркала) «С тоном»
+    // совпадает с прямым путём — не запускаем холостой 2360² HalfFloat-проход.
+    if (tone === 'on') this.analysisActive = isAnalysisActive(this.analysis);
     else if (tone === 'off') this.analysisActive = false;
     this.lampMarkersGroup.visible = false;
     try {
@@ -1846,16 +1969,25 @@ export class StudioScene {
       context.drawImage(this.renderer.domElement, 0, 0);
     } finally {
       // Возвращаем экранный холст и режим анализа в исходное состояние при
-      // любом исходе (dithering материалов восстановит renderSceneToCanvas по
-      // фактическому analysisActive).
+      // любом исходе. Крупные фото-мишени либо сжимаются до 1×1 (если анализ на
+      // экране не активен / активен силуэт), либо возвращаются к экранному размеру
+      // в renderSceneToCanvas(this.camera) (#11).
       this.analysisActive = analysisWasActive;
       this.lampMarkersGroup.visible = markersWereVisible;
       this.renderer.setPixelRatio(this.pixelRatio);
       this.renderer.setSize(this.width, this.height, false);
       this.updateCamera();
-      // Экранный кадр тоже перерисовывается через активную цепочку: иначе после
-      // «В Фото» с анализом на холсте остался бы необработанный кадр.
-      this.renderSceneToCanvas(this.camera);
+      if (!this.analysisActive || this.silhouetteActive()) {
+        this.releaseAnalysisTargets();
+      }
+      try {
+        // Экранный кадр тоже перерисовывается через активную цепочку: иначе после
+        // «В Фото» с анализом на холсте остался бы необработанный кадр.
+        this.renderSceneToCanvas(this.camera);
+      } catch (error) {
+        this.releaseAnalysisTargets();
+        throw error;
+      }
     }
     return snapshot;
   }
@@ -1881,9 +2013,9 @@ export class StudioScene {
     this.resizeObserver.disconnect();
     window.removeEventListener('resize', this.handleResize);
     this.canvas.removeEventListener('webglcontextlost', this.handleContextLost);
-    this.spot.shadow.map?.dispose();
-    this.secondSpot.shadow.map?.dispose();
-    this.thirdSpot.shadow.map?.dispose();
+    this.disposeShadowMap(this.spot);
+    this.disposeShadowMap(this.secondSpot);
+    this.disposeShadowMap(this.thirdSpot);
     this.disposeBackdropMesh();
     this.disposeSurfaceMesh();
     this.scene.remove(this.envGroup, this.envBounceSurface, this.envBounceBackdrop);

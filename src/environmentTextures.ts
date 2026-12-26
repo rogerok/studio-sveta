@@ -698,6 +698,7 @@ export class EnvironmentMaterialLibrary {
     private readonly size: number = TEXTURE_SIZE,
     private readonly anisotropy = 4,
     maxCachedFamilies: number = DEFAULT_MAX_CACHED_FAMILIES,
+    private readonly onDisposeMaterial?: (material: THREE.MeshPhysicalMaterial) => void,
   ) {
     this.maxCachedFamilies = Number.isFinite(maxCachedFamilies)
       ? Math.max(0, Math.floor(maxCachedFamilies))
@@ -732,7 +733,11 @@ export class EnvironmentMaterialLibrary {
     const current = this.slots.get(slot);
     if (!current) return;
     this.slots.delete(slot);
-    current.material.dispose();
+    try {
+      current.material.dispose();
+    } finally {
+      this.onDisposeMaterial?.(current.material);
+    }
     const textures = this.textureCache.get(current.family);
     if (!textures) return;
     textures.refs = Math.max(0, textures.refs - 1);
