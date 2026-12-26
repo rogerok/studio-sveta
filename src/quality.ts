@@ -3,11 +3,11 @@
  *
  * На iPad Safari держит canvas, MSAA-буфер и карты теней в общей памяти
  * устройства. Две карты 2048² вместе с Retina-буфером 2× и сглаживанием
- * могут привести к остановке WebGL. Поэтому для основного сенсорного
- * указателя (iPad) включается облегчённый профиль: плотность 1.5 вместо 2,
- * canvas без MSAA и карты теней 1024² вместо 2048². Внешний вид, пропорции,
- * свет, камера и экспорт PNG при этом не меняются — только внутреннее
- * разрешение экранного холста и размер карт теней.
+ * могут привести к остановке WebGL. Поэтому для iPad и сенсорных устройств
+ * (включая iPad с Magic Keyboard или трекпадом) включается облегчённый профиль:
+ * плотность 1.5 вместо 2, canvas без MSAA и карты теней 1024² вместо 2048².
+ * Внешний вид, пропорции, свет, камера и экспорт PNG при этом не меняются —
+ * только внутреннее разрешение экранного холста и размер карт теней.
  */
 
 export interface SceneQuality {
@@ -38,21 +38,131 @@ export function qualityFor(touchFirst: boolean): SceneQuality {
 }
 
 /**
- * Основной указатель сенсорный? На iPad Safari `(pointer: coarse)` истинно;
- * на компьютере с мышью ложно. Ошибки или отсутствие matchMedia не должны
- * ломать запуск — тогда остаётся настольный профиль.
+ * Сведения о среде браузера для определения iPad и других мобильных/планшетных
+ * сенсорных устройств. По умолчанию читаются из `navigator`; в тестах передаются явно.
  */
-export function prefersTouchQuality(
-  matcher: (query: string) => boolean = (query) =>
-    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-      ? window.matchMedia(query).matches
-      : false,
-): boolean {
+export interface TouchDetectionEnv {
+  readonly userAgent?: string;
+  readonly platform?: string;
+  readonly maxTouchPoints?: number;
+  readonly userAgentData?: { readonly mobile?: boolean } | null;
+}
+
+const IPAD_RE = /\biPad(?:OS)?\b/i;
+const IOS_MOBILE_RE = /\b(?:iPhone|iPod)\b/i;
+const MACINTOSH_RE = /\bMacintosh\b/i;
+const MOBILE_TABLET_UA_RE = /\b(?:Android|Mobile|Tablet|Silk|PlayBook)\b/i;
+
+function defaultMediaMatcher(query: string): boolean {
+  return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia(query)?.matches === true
+    : false;
+}
+
+function defaultTouchDetectionEnv(): TouchDetectionEnv | undefined {
   try {
-    return matcher('(pointer: coarse)') === true;
+    return typeof navigator !== 'undefined' ? (navigator as TouchDetectionEnv) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function safeMatch(matcher: (query: string) => boolean, query: string): boolean {
+  try {
+    return matcher(query) === true;
   } catch {
     return false;
   }
+}
+
+function readString(getter: () => unknown): string {
+  try {
+    const value = getter();
+    return typeof value === 'string' ? value : '';
+  } catch {
+    return '';
+  }
+}
+
+function readTouchPoints(env: TouchDetectionEnv): number {
+  try {
+    const value = env.maxTouchPoints;
+    return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function readMobileHint(env: TouchDetectionEnv): boolean {
+  try {
+    return env.userAgentData?.mobile === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Похоже ли устройство на iPad, включая iPadOS в настольном режиме Safari,
+ * где UA притворяется `Macintosh` / `MacIntel`, но `maxTouchPoints > 1`.
+ * Настольный Mac всегда сообщает `maxTouchPoints === 0`.
+ */
+export function isIPadLikeDevice(
+  env: TouchDetectionEnv | null | undefined = defaultTouchDetectionEnv(),
+): boolean {
+  if (!env) return false;
+  const ua = readString(() => env.userAgent);
+  const platform = readString(() => env.platform);
+  if (IPAD_RE.test(ua) || IPAD_RE.test(platform)) return true;
+  const isMacMask = MACINTOSH_RE.test(ua) || platform === 'MacIntel';
+  return isMacMask && readTouchPoints(env) > 1;
+}
+
+function isIOSMobileDevice(env: TouchDetectionEnv): boolean {
+  const ua = readString(() => env.userAgent);
+  const platform = readString(() => env.platform);
+  return IOS_MOBILE_RE.test(ua) || IOS_MOBILE_RE.test(platform);
+}
+
+function isMobileTabletEnv(env: TouchDetectionEnv): boolean {
+  if (readMobileHint(env)) return true;
+  const ua = readString(() => env.userAgent);
+  return MOBILE_TABLET_UA_RE.test(ua);
+}
+
+/**
+ * Нужен ли устройству сенсорный/планшетный профиль?
+ *
+ * На iPad с Magic Keyboard, трекпадом или мышью Safari может отдавать
+ * `(pointer: coarse) === false`, поэтому кроме основного грубого указателя
+ * проверяются iPadOS в настольном режиме (`Macintosh` / `MacIntel` +
+ * `maxTouchPoints > 1`), явные iPad/iPhone/iPod UA и мобильные/планшетные
+ * UA (например, Android) при наличии сенсорного ввода (`(any-pointer: coarse)`
+ * или `maxTouchPoints > 0`).
+ *
+ * Ноутбуки Windows/Linux с сенсорным экраном и основной мышью остаются на
+ * настольном профиле. Ошибки matchMedia или отсутствие navigator не ломают
+ * запуск и возвращают `false`.
+ */
+export function prefersTouchQuality(
+  matcher?: (query: string) => boolean,
+  env?: TouchDetectionEnv | null,
+): boolean {
+  const match = matcher ?? defaultMediaMatcher;
+  if (safeMatch(match, '(pointer: coarse)')) return true;
+
+  // Когда передан тестовый matcher без явного env, не читаем глобальный
+  // navigator — так юнит-тесты остаются детерминированными на любой ОС.
+  const resolvedEnv =
+    env !== undefined ? env : matcher === undefined ? defaultTouchDetectionEnv() : undefined;
+  if (!resolvedEnv) return false;
+
+  if (isIPadLikeDevice(resolvedEnv) || isIOSMobileDevice(resolvedEnv)) return true;
+
+  if (isMobileTabletEnv(resolvedEnv)) {
+    return safeMatch(match, '(any-pointer: coarse)') || readTouchPoints(resolvedEnv) > 0;
+  }
+
+  return false;
 }
 
 /**
