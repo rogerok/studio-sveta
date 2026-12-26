@@ -89,10 +89,10 @@ export function valueNoise(
   const ty = fy - iy;
   const sx = tx * tx * (3 - 2 * tx);
   const sy = ty * ty * (3 - 2 * ty);
-  const x0 = ((ix % px) + px) % px;
-  const y0 = ((iy % py) + py) % py;
-  const x1 = (x0 + 1) % px;
-  const y1 = (y0 + 1) % py;
+  const x0 = ix >= 0 && ix < px ? ix : ((ix % px) + px) % px;
+  const y0 = iy >= 0 && iy < py ? iy : ((iy % py) + py) % py;
+  const x1 = x0 + 1 < px ? x0 + 1 : 0;
+  const y1 = y0 + 1 < py ? y0 + 1 : 0;
   const a = hashCell(x0, y0, seed);
   const b = hashCell(x1, y0, seed);
   const c = hashCell(x0, y1, seed);
@@ -127,8 +127,12 @@ export function fbmNoise(
 
 /** Мягкий профиль поры: 1 в центре, 0 на радиусе r. */
 function pore(du: number, dv: number, radius: number): number {
-  const d = Math.sqrt(du * du + dv * dv);
-  return 1 - smoothstep(radius * 0.35, radius, d);
+  const distSq = du * du + dv * dv;
+  if (radius <= 0 || distSq >= radius * radius) return 0;
+  const inner = radius * 0.35;
+  if (distSq <= inner * inner) return 1;
+  const d = Math.sqrt(distSq);
+  return 1 - smoothstep(inner, radius, d);
 }
 
 interface Sample {
@@ -137,55 +141,57 @@ interface Sample {
   roughness: number;
 }
 
-/** Генераторы семейств: u, v — координаты тайла [0, 1). */
-const GENERATORS: Record<MaterialFamily, (u: number, v: number) => Sample> = {
-  paper: (u, v) => {
+type SampleGenerator = (u: number, v: number, out: Sample) => void;
+
+/** Генераторы семейств: u, v — координаты тайла [0, 1); пишут в переиспользуемый out без аллокаций. */
+const GENERATORS: Record<MaterialFamily, SampleGenerator> = {
+  paper: (u, v, out) => {
     // Продольные волокна: медленно поперёк, быстро вдоль V, плюс слабые поперечные.
     const along = valueNoise(u, v, 5, 96, 11);
     const cross = valueNoise(u, v, 84, 4, 17);
     const cloud = fbmNoise(u, v, 3, 3, 4, 0.5, 31);
-    const detail = 0.94 + (along - 0.5) * 0.04 + (cross - 0.5) * 0.012 + (cloud - 0.5) * 0.04;
-    const height = 0.5 + (along - 0.5) * 0.2 + (cross - 0.5) * 0.06 + (cloud - 0.5) * 0.12;
-    const roughness = 0.95 + (cloud - 0.5) * 0.05;
-    return { detail, height, roughness };
+    out.detail = 0.94 + (along - 0.5) * 0.04 + (cross - 0.5) * 0.012 + (cloud - 0.5) * 0.04;
+    out.height = 0.5 + (along - 0.5) * 0.2 + (cross - 0.5) * 0.06 + (cloud - 0.5) * 0.12;
+    out.roughness = 0.95 + (cloud - 0.5) * 0.05;
   },
-  plaster: (u, v) => {
+  plaster: (u, v, out) => {
     // Крупные мягкие натёки + мелкая зернистость.
     const flow = fbmNoise(u, v, 2, 2, 5, 0.55, 23);
     const fine = fbmNoise(u, v, 24, 24, 2, 0.5, 41);
-    const detail = 0.87 + flow * 0.13 + (fine - 0.5) * 0.035;
-    const height = 0.3 + flow * 0.45 + (fine - 0.5) * 0.28;
-    const roughness = 0.95 + (flow - 0.5) * 0.07;
-    return { detail, height, roughness };
+    out.detail = 0.87 + flow * 0.13 + (fine - 0.5) * 0.035;
+    out.height = 0.3 + flow * 0.45 + (fine - 0.5) * 0.28;
+    out.roughness = 0.95 + (flow - 0.5) * 0.07;
   },
-  concrete: (u, v) => {
+  concrete: (u, v, out) => {
     const cloud = fbmNoise(u, v, 3, 3, 5, 0.55, 37);
     const speck = fbmNoise(u, v, 32, 32, 2, 0.5, 43);
     // Редкие поры: ячейки 48×48, в части ячеек — круглое углубление.
     const cells = 48;
-    const cx = Math.floor(u * cells);
-    const cy = Math.floor(v * cells);
-    const fx = u * cells - cx;
-    const fy = v * cells - cy;
+    const ux = u * cells;
+    const vy = v * cells;
+    const cx = Math.floor(ux);
+    const cy = Math.floor(vy);
+    const fx = ux - cx;
+    const fy = vy - cy;
     let holes = 0;
     for (let oy = -1; oy <= 1; oy += 1) {
+      const ny = (cy + oy + cells) % cells;
       for (let ox = -1; ox <= 1; ox += 1) {
         const nx = (cx + ox + cells) % cells;
-        const ny = (cy + oy + cells) % cells;
         const chance = hashCell(nx, ny, 51);
         if (chance > 0.045) continue;
         const px = ox + 0.2 + hashCell(nx, ny, 59) * 0.6;
         const py = oy + 0.2 + hashCell(nx, ny, 61) * 0.6;
         const radius = 0.1 + hashCell(nx, ny, 67) * 0.2;
-        holes = Math.max(holes, pore(fx - px, fy - py, radius));
+        const p = pore(fx - px, fy - py, radius);
+        if (p > holes) holes = p;
       }
     }
-    const detail = 0.89 + (cloud - 0.5) * 0.2 + (speck - 0.5) * 0.05 - holes * 0.2;
-    const height = 0.55 + (cloud - 0.5) * 0.3 + (speck - 0.5) * 0.12 - holes * 0.35;
-    const roughness = 0.94 + (cloud - 0.5) * 0.06 + holes * 0.05;
-    return { detail, height, roughness };
+    out.detail = 0.89 + (cloud - 0.5) * 0.2 + (speck - 0.5) * 0.05 - holes * 0.2;
+    out.height = 0.55 + (cloud - 0.5) * 0.3 + (speck - 0.5) * 0.12 - holes * 0.35;
+    out.roughness = 0.94 + (cloud - 0.5) * 0.06 + holes * 0.05;
   },
-  brick: (u, v) => {
+  brick: (u, v, out) => {
     const rows = 8;
     const cols = 4;
     const rowF = v * rows;
@@ -193,8 +199,9 @@ const GENERATORS: Record<MaterialFamily, (u: number, v: number) => Sample> = {
     const fv = rowF - row;
     const offset = (row & 1) * 0.5;
     const colF = u * cols + offset;
-    const col = ((Math.floor(colF) % cols) + cols) % cols;
-    const fu = colF - Math.floor(colF);
+    const colFloor = Math.floor(colF);
+    const col = ((colFloor % cols) + cols) % cols;
+    const fu = colF - colFloor;
     const dv = Math.min(fv, 1 - fv);
     const du = Math.min(fu, 1 - fu);
     // Растворные швы: горизонтальные шире, вертикальные уже; скруглённые края.
@@ -207,23 +214,22 @@ const GENERATORS: Record<MaterialFamily, (u: number, v: number) => Sample> = {
     const bevel = smoothstep(0.03, 0.12, dv) * smoothstep(0.02, 0.1, du);
     const brickDetail = 0.8 + tone * 0.1 + (grain - 0.5) * 0.14;
     const mortarDetail = 0.95 + (mortarGrit - 0.5) * 0.1;
-    const detail = mix(mortarDetail, brickDetail, brickMask);
-    const height =
+    out.detail = mix(mortarDetail, brickDetail, brickMask);
+    out.height =
       0.16 + mortarGrit * 0.08 + brickMask * (0.58 + bevel * 0.1 + (grain - 0.5) * 0.16);
-    const roughness = mix(0.98, 0.9 + (tone - 0.5) * 0.06 + (grain - 0.5) * 0.05, brickMask);
-    return { detail, height, roughness };
+    out.roughness = mix(0.98, 0.9 + (tone - 0.5) * 0.06 + (grain - 0.5) * 0.05, brickMask);
   },
-  stone: (u, v) => {
+  stone: (u, v, out) => {
     const mottle = fbmNoise(u, v, 3, 3, 5, 0.58, 71);
     const grain = fbmNoise(u, v, 36, 36, 2, 0.5, 73);
     const ridgeSource = fbmNoise(u, v, 2, 2, 4, 0.55, 79);
-    const vein = Math.pow(clamp01(1 - Math.abs(ridgeSource * 2 - 1) * 2.2), 3);
-    const detail = 0.85 + mottle * 0.13 + (grain - 0.5) * 0.06 - vein * 0.07;
-    const height = 0.35 + mottle * 0.4 + (grain - 0.5) * 0.3 - vein * 0.1;
-    const roughness = 0.93 + (mottle - 0.5) * 0.08;
-    return { detail, height, roughness };
+    const vBase = clamp01(1 - Math.abs(ridgeSource * 2 - 1) * 2.2);
+    const vein = vBase * vBase * vBase;
+    out.detail = 0.85 + mottle * 0.13 + (grain - 0.5) * 0.06 - vein * 0.07;
+    out.height = 0.35 + mottle * 0.4 + (grain - 0.5) * 0.3 - vein * 0.1;
+    out.roughness = 0.93 + (mottle - 0.5) * 0.08;
   },
-  linen: (u, v) => {
+  linen: (u, v, out) => {
     // Полотняное переплетение: нити по U и V поочерёдно выходят наверх.
     const threads = 44;
     const tu = u * threads;
@@ -236,32 +242,29 @@ const GENERATORS: Record<MaterialFamily, (u: number, v: number) => Sample> = {
     const weave = clamp01(0.5 + (warp - 0.5) * 0.55 * (0.6 + over) + (weft - 0.5) * 0.55 * (1.4 - over));
     const slub = fbmNoise(u, v, 4, 4, 4, 0.55, 89);
     const fibre = fbmNoise(u, v, 64, 64, 2, 0.5, 97);
-    const detail = 0.82 + weave * 0.13 + (slub - 0.5) * 0.09 + (fibre - 0.5) * 0.03;
-    const height = 0.2 + weave * 0.6 + (slub - 0.5) * 0.2 + (fibre - 0.5) * 0.08;
-    const roughness = 0.96 + (slub - 0.5) * 0.05;
-    return { detail, height, roughness };
+    out.detail = 0.82 + weave * 0.13 + (slub - 0.5) * 0.09 + (fibre - 0.5) * 0.03;
+    out.height = 0.2 + weave * 0.6 + (slub - 0.5) * 0.2 + (fibre - 0.5) * 0.08;
+    out.roughness = 0.96 + (slub - 0.5) * 0.05;
   },
-  velvet: (u, v) => {
+  velvet: (u, v, out) => {
     const nap = fbmNoise(u, v, 72, 72, 3, 0.55, 101);
     const pile = fbmNoise(u, v, 5, 5, 4, 0.55, 103);
-    const detail = 0.86 + nap * 0.1 + (pile - 0.5) * 0.07;
-    const height = 0.5 + (nap - 0.5) * 0.5 + (pile - 0.5) * 0.25;
-    const roughness = 0.95 + (pile - 0.5) * 0.06;
-    return { detail, height, roughness };
+    out.detail = 0.86 + nap * 0.1 + (pile - 0.5) * 0.07;
+    out.height = 0.5 + (nap - 0.5) * 0.5 + (pile - 0.5) * 0.25;
+    out.roughness = 0.95 + (pile - 0.5) * 0.06;
   },
-  satin: (u, v) => {
+  satin: (u, v, out) => {
     // Атлас — гладкая ткань с мягким вытянутым бликом (его даёт анизотропия
     // материала). Частые продольные полосы в картах сильно ослаблены: раньше
     // они читались как штриховка металла/вельвета.
     const streak = valueNoise(u, v, 2, 110, 113);
     const streak2 = valueNoise(u, v, 5, 180, 127);
     const soft = fbmNoise(u, v, 3, 3, 3, 0.5, 131);
-    const detail = 0.93 + (streak - 0.5) * 0.032 + (streak2 - 0.5) * 0.012 + (soft - 0.5) * 0.035;
-    const height = 0.5 + (streak - 0.5) * 0.08 + (streak2 - 0.5) * 0.028 + (soft - 0.5) * 0.08;
-    const roughness = 0.95 + (streak - 0.5) * 0.03 + (soft - 0.5) * 0.04;
-    return { detail, height, roughness };
+    out.detail = 0.93 + (streak - 0.5) * 0.032 + (streak2 - 0.5) * 0.012 + (soft - 0.5) * 0.035;
+    out.height = 0.5 + (streak - 0.5) * 0.08 + (streak2 - 0.5) * 0.028 + (soft - 0.5) * 0.08;
+    out.roughness = 0.95 + (streak - 0.5) * 0.03 + (soft - 0.5) * 0.04;
   },
-  curtain: (u, v) => {
+  curtain: (u, v, out) => {
     // Плотная ткань: мелкое переплетение (заметно слабее, чем у льна) и мягкие неровности,
     // чтобы главным объёмом шторы оставались крупные геометрические складки.
     const threads = 64;
@@ -272,35 +275,33 @@ const GENERATORS: Record<MaterialFamily, (u: number, v: number) => Sample> = {
     const weave = clamp01(0.5 + (warp - 0.5) * 0.6 + (weft - 0.5) * 0.45);
     const soft = fbmNoise(u, v, 3, 3, 4, 0.55, 137);
     const fibre = fbmNoise(u, v, 56, 56, 2, 0.5, 139);
-    const detail = 0.89 + weave * 0.06 + (soft - 0.5) * 0.08 + (fibre - 0.5) * 0.04;
-    const height = 0.35 + weave * 0.32 + (soft - 0.5) * 0.3 + (fibre - 0.5) * 0.1;
-    const roughness = 0.96 + (soft - 0.5) * 0.05;
-    return { detail, height, roughness };
+    out.detail = 0.89 + weave * 0.06 + (soft - 0.5) * 0.08 + (fibre - 0.5) * 0.04;
+    out.height = 0.35 + weave * 0.32 + (soft - 0.5) * 0.3 + (fibre - 0.5) * 0.1;
+    out.roughness = 0.96 + (soft - 0.5) * 0.05;
   },
-  wood: (u, v) => {
+  wood: (u, v, out) => {
     // Волокна и годовые кольца вдоль V: кольца медленно меняются по U и изгибаются.
     const warp = fbmNoise(u, v, 2, 2, 4, 0.55, 151);
     const rings = 0.5 + 0.5 * Math.sin(2 * Math.PI * (u * 5 + warp * 1.35));
     const longGrain = valueNoise(u, v, 7, 150, 149);
     const broad = valueNoise(u, v, 3, 36, 157);
     const pores = fbmNoise(u, v, 60, 90, 2, 0.5, 163);
-    const detail = 0.79 + rings * 0.11 + (longGrain - 0.5) * 0.08 + (broad - 0.5) * 0.06 + (pores - 0.5) * 0.03;
-    const height = 0.42 + rings * 0.24 + (longGrain - 0.5) * 0.28 + (broad - 0.5) * 0.14 - (pores > 0.68 ? 0.1 : 0);
-    const roughness = 0.95 + (longGrain - 0.5) * 0.08 + (rings - 0.5) * 0.04;
-    return { detail, height, roughness };
+    out.detail = 0.79 + rings * 0.11 + (longGrain - 0.5) * 0.08 + (broad - 0.5) * 0.06 + (pores - 0.5) * 0.03;
+    out.height = 0.42 + rings * 0.24 + (longGrain - 0.5) * 0.28 + (broad - 0.5) * 0.14 - (pores > 0.68 ? 0.1 : 0);
+    out.roughness = 0.95 + (longGrain - 0.5) * 0.08 + (rings - 0.5) * 0.04;
   },
-  marble: (u, v) => {
+  marble: (u, v, out) => {
     const cloud = fbmNoise(u, v, 2, 2, 4, 0.55, 167);
     const turbulence = fbmNoise(u, v, 3, 3, 5, 0.6, 173);
-    const ridge = Math.abs(turbulence * 2 - 1);
-    const vein = Math.exp(-Math.pow(ridge * 10.5, 2));
+    const r1 = Math.abs(turbulence * 2 - 1) * 10.5;
+    const vein = Math.exp(-(r1 * r1));
     const vein2Source = fbmNoise(u, v, 5, 4, 4, 0.55, 179);
-    const vein2 = Math.exp(-Math.pow(Math.abs(vein2Source * 2 - 1) * 13, 2));
+    const r2 = Math.abs(vein2Source * 2 - 1) * 13;
+    const vein2 = Math.exp(-(r2 * r2));
     const fine = fbmNoise(u, v, 48, 48, 2, 0.5, 181);
-    const detail = 0.93 + (cloud - 0.5) * 0.075 - vein * 0.2 - vein2 * 0.08 + (fine - 0.5) * 0.025;
-    const height = 0.5 + (cloud - 0.5) * 0.12 - vein * 0.14 + (fine - 0.5) * 0.06;
-    const roughness = 0.9 + (cloud - 0.5) * 0.08 + vein * 0.08;
-    return { detail, height, roughness };
+    out.detail = 0.93 + (cloud - 0.5) * 0.075 - vein * 0.2 - vein2 * 0.08 + (fine - 0.5) * 0.025;
+    out.height = 0.5 + (cloud - 0.5) * 0.12 - vein * 0.14 + (fine - 0.5) * 0.06;
+    out.roughness = 0.9 + (cloud - 0.5) * 0.08 + vein * 0.08;
   },
 };
 
@@ -322,13 +323,16 @@ export function generateMaterialField(
   const baseSeed = SEEDS[family] + seedOffset;
   // Свой seed на семейство: сдвигаем хеш-константу через значение шума.
   const seedInfluence = (hashCell(baseSeed, seedOffset, 9973) - 0.5) * 0.002;
+  const detailSeedShift = seedInfluence * 0.05;
+  const sample: Sample = { detail: 0, height: 0, roughness: 0 };
   for (let y = 0; y < n; y += 1) {
     const v = (y + 0.5) / n;
+    const rowOffset = y * n;
     for (let x = 0; x < n; x += 1) {
       const u = (x + 0.5) / n;
-      const sample = generator(u, v);
-      const i = y * n + x;
-      detail[i] = clamp01(sample.detail + seedInfluence * 0.05);
+      generator(u, v, sample);
+      const i = rowOffset + x;
+      detail[i] = clamp01(sample.detail + detailSeedShift);
       height[i] = clamp01(sample.height + seedInfluence);
       roughness[i] = clamp01(sample.roughness);
     }
@@ -345,18 +349,23 @@ export function generateMaterialField(
 export function heightToNormal(height: Float32Array, size: number, strength = 1): Float32Array {
   const n = Math.max(2, Math.floor(size));
   const normals = new Float32Array(n * n * 3);
-  const wrap = (value: number): number => ((value % n) + n) % n;
+  const halfStrength = 0.5 * strength;
   for (let y = 0; y < n; y += 1) {
+    const row = y * n;
+    const rowDown = (y === 0 ? n - 1 : y - 1) * n;
+    const rowUp = (y === n - 1 ? 0 : y + 1) * n;
     for (let x = 0; x < n; x += 1) {
-      const left = height[y * n + wrap(x - 1)] as number;
-      const right = height[y * n + wrap(x + 1)] as number;
-      const down = height[wrap(y - 1) * n + x] as number;
-      const up = height[wrap(y + 1) * n + x] as number;
+      const xLeft = x === 0 ? n - 1 : x - 1;
+      const xRight = x === n - 1 ? 0 : x + 1;
+      const left = height[row + xLeft] as number;
+      const right = height[row + xRight] as number;
+      const down = height[rowDown + x] as number;
+      const up = height[rowUp + x] as number;
       // Высота растёт к +U/+V → поверхность наклонена к −U/−V.
-      const dx = -(right - left) * 0.5 * strength;
-      const dy = -(up - down) * 0.5 * strength;
+      const dx = -(right - left) * halfStrength;
+      const dy = -(up - down) * halfStrength;
       const inv = 1 / Math.sqrt(dx * dx + dy * dy + 1);
-      const i = (y * n + x) * 3;
+      const i = (row + x) * 3;
       normals[i] = dx * inv;
       normals[i + 1] = dy * inv;
       normals[i + 2] = inv;
@@ -661,24 +670,41 @@ function disposeTextureSet(set: EnvironmentTextureSet): void {
 
 export type EnvironmentSlot = 'backdrop' | 'surface';
 
+/** Сколько семейств фактур держать в LRU-кэше по умолчанию (включая активные в слотах). */
+export const DEFAULT_MAX_CACHED_FAMILIES = 4;
+
+interface TextureCacheEntry {
+  set: EnvironmentTextureSet;
+  refs: number;
+}
+
 /**
  * Кэш материалов окружения на два слота (фон и поверхность).
  *
  * Материал держится, пока семейство и оттенок слота не изменились (смена
- * цвета его не пересоздаёт). После смены слота прежний материал освобождается;
- * карты семейства разделяются слотами по счётчику ссылок и освобождаются,
- * когда исчезает последний материал этого семейства — GPU-память не копится.
+ * цвета его не пересоздаёт). Карты семейства разделяются слотами по счётчику
+ * ссылок и после освобождения слота сохраняются в ограниченном LRU-кэше
+ * (`maxCachedFamilies`), чтобы переключение туда-обратно и Undo не
+ * перегенерировали процедурные карты. Активные семейства (`refs > 0`) никогда
+ * не вытесняются; при превышении лимита вытесняется наиболее давно
+ * использованное простаивающее семейство с явным `dispose()` всех его текстур.
  */
 export class EnvironmentMaterialLibrary {
-  private readonly textureCache = new Map<MaterialFamily, { set: EnvironmentTextureSet; refs: number }>();
+  private readonly textureCache = new Map<MaterialFamily, TextureCacheEntry>();
   private readonly slots = new Map<EnvironmentSlot, { material: THREE.MeshPhysicalMaterial; family: MaterialFamily }>();
+  private readonly maxCachedFamilies: number;
 
   constructor(
     private readonly size: number = TEXTURE_SIZE,
     private readonly anisotropy = 4,
-  ) {}
+    maxCachedFamilies: number = DEFAULT_MAX_CACHED_FAMILIES,
+  ) {
+    this.maxCachedFamilies = Number.isFinite(maxCachedFamilies)
+      ? Math.max(0, Math.floor(maxCachedFamilies))
+      : DEFAULT_MAX_CACHED_FAMILIES;
+  }
 
-  /** Материал слота; при смене семейства/оттенка старый освобождается. */
+  /** Материал слота; при смене семейства/оттенка старый материал освобождается. */
   acquire(
     slot: EnvironmentSlot,
     family: MaterialFamily,
@@ -688,17 +714,20 @@ export class EnvironmentMaterialLibrary {
     const key = `Env:${recipeKey(family, variant)}`;
     const existing = this.slots.get(slot);
     if (existing && existing.material.name === key) {
+      const cached = this.textureCache.get(family);
+      if (cached) this.touchTexture(family, cached);
       applyEnvironmentColor(existing.material, family, colorHex);
       return existing.material;
     }
-    if (existing) this.releaseSlot(slot);
     const textures = this.acquireTextures(family);
     const material = buildEnvironmentMaterial(family, variant, colorHex, textures);
+    if (existing) this.releaseSlot(slot);
     this.slots.set(slot, { material, family });
+    this.evictIdle();
     return material;
   }
 
-  /** Освобождает материал слота и, если на семейство больше нет ссылок, его карты. */
+  /** Освобождает материал слота; карты семейства остаются в LRU-кэше в пределах лимита. */
   releaseSlot(slot: EnvironmentSlot): void {
     const current = this.slots.get(slot);
     if (!current) return;
@@ -706,10 +735,25 @@ export class EnvironmentMaterialLibrary {
     current.material.dispose();
     const textures = this.textureCache.get(current.family);
     if (!textures) return;
-    textures.refs -= 1;
-    if (textures.refs <= 0) {
-      disposeTextureSet(textures.set);
-      this.textureCache.delete(current.family);
+    textures.refs = Math.max(0, textures.refs - 1);
+    if (textures.refs === 0) {
+      this.touchTexture(current.family, textures);
+      this.evictIdle();
+    }
+  }
+
+  private touchTexture(family: MaterialFamily, entry: TextureCacheEntry): void {
+    this.textureCache.delete(family);
+    this.textureCache.set(family, entry);
+  }
+
+  private evictIdle(): void {
+    if (this.textureCache.size <= this.maxCachedFamilies) return;
+    for (const [family, entry] of this.textureCache) {
+      if (entry.refs > 0) continue;
+      disposeTextureSet(entry.set);
+      this.textureCache.delete(family);
+      if (this.textureCache.size <= this.maxCachedFamilies) break;
     }
   }
 
@@ -717,14 +761,16 @@ export class EnvironmentMaterialLibrary {
     const cached = this.textureCache.get(family);
     if (cached) {
       cached.refs += 1;
+      this.touchTexture(family, cached);
       return cached.set;
     }
     const set = buildEnvironmentTextures(family, this.size, this.anisotropy);
     this.textureCache.set(family, { set, refs: 1 });
+    this.evictIdle();
     return set;
   }
 
-  /** Сколько семейств держат карты в кэше (для тестов и проверок утечек). */
+  /** Сколько семейств держат карты в кэше (активные и в LRU, для тестов и проверок утечек). */
   get cachedFamilies(): number {
     return this.textureCache.size;
   }
@@ -734,7 +780,7 @@ export class EnvironmentMaterialLibrary {
     return this.slots.size;
   }
 
-  /** Полностью освобождает материалы и карты (dispose сцены). */
+  /** Полностью освобождает материалы и все закэшированные карты (dispose сцены). */
   dispose(): void {
     for (const slot of [...this.slots.keys()]) this.releaseSlot(slot);
     for (const entry of this.textureCache.values()) disposeTextureSet(entry.set);
