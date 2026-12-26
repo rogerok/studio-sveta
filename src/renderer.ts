@@ -26,6 +26,7 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { RectAreaLightUniformsLib } from 'three/examples/jsm/lights/RectAreaLightUniformsLib.js';
 import { GLTFLoader, type GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { getBackdrop, getSurface, type BackdropId, type SurfaceId } from './environment';
 import {
   ENV_BOUNCE,
@@ -528,6 +529,12 @@ export class StudioScene {
     // На iPad Safari общая память GPU ограничена: сенсорный профиль снижает
     // плотность холста, убирает MSAA и уменьшает карты теней до 1024².
     this.quality = qualityFor(prefersTouchQuality());
+    // Декодер EXT_meshopt_compression встроен прямо в бандл Three.js (WASM
+    // внутри модуля, без внешних CDN-запросов) — обязателен для сжатых GLB.
+    if (typeof this.loader.setMeshoptDecoder === 'function') {
+      this.loader.setMeshoptDecoder(MeshoptDecoder);
+    }
+
     // Площадные источники (мягкие октобокс/софтбокс) используют LTC-текстуры
     // Three.js; инициализируем их до создания прожекторов и первого рендера.
     RectAreaLightUniformsLib.init();
