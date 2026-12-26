@@ -177,6 +177,8 @@ export class LightPanel {
   private heightPointerId: number | null = null;
   private brightnessPointerActive = false;
   private brightnessPointerId: number | null = null;
+  private lastOrbitValueNow: string | null = null;
+  private lastOrbitValueText: string | null = null;
   private readonly cleanups: Array<() => void> = [];
 
   constructor(
@@ -323,6 +325,30 @@ export class LightPanel {
     this.dom.animation.setAttribute('aria-pressed', active ? 'true' : 'false');
   }
 
+  /**
+   * Лёгкая синхронизация только положения активной лампы на круговой схеме
+   * (горячий путь анимации света и ведения лампы по кругу): не трогает плитки,
+   * ползунки, цвета, селекты и остальные лампы.
+   */
+  syncOrbit(state: SceneState, slot: LampSlot = this.activeLamp): void {
+    if (slot !== this.activeLamp) {
+      this.sync(state, this.activeLamp);
+      return;
+    }
+    let azimuth: number;
+    let elevation: number;
+    if (slot === 'primary') {
+      azimuth = state.azimuth;
+      elevation = state.elevation;
+    } else {
+      const lamp = slot === 'second' ? state.secondLight : state.thirdLight;
+      if (!lamp) return;
+      azimuth = lamp.azimuth;
+      elevation = lamp.elevation;
+    }
+    this.updateActiveOrbitDom(azimuth, elevation);
+  }
+
   /** Обновляет список ламп, схему, подписи, ползунки, цвета, тип и насадку под состояние. */
   sync(state: SceneState, activeLamp: LampSlot = this.activeLamp): void {
     // Активной может оказаться только существующая лампа. Если после отмены
@@ -337,21 +363,8 @@ export class LightPanel {
     this.dom.panel.dataset.activeEnabled = String(active.enabled);
     this.dom.number.textContent = number;
 
-    const lamp = schemeLampPoint(active.azimuth, SCHEME_ORBIT_RADIUS, SCHEME_CENTER);
-    this.dom.lamp.setAttribute('transform', `translate(${lamp.x.toFixed(2)} ${lamp.y.toFixed(2)})`);
-    const unitX = Math.sin((active.azimuth * Math.PI) / 180);
-    const unitY = Math.cos((active.azimuth * Math.PI) / 180);
-    const rayEndX = SCHEME_CENTER + unitX * SCHEME_RAY_END_RADIUS;
-    const rayEndY = SCHEME_CENTER + unitY * SCHEME_RAY_END_RADIUS;
-    this.dom.ray.setAttribute('x1', lamp.x.toFixed(2));
-    this.dom.ray.setAttribute('y1', lamp.y.toFixed(2));
-    this.dom.ray.setAttribute('x2', rayEndX.toFixed(2));
-    this.dom.ray.setAttribute('y2', rayEndY.toFixed(2));
-
-    const orbit = this.dom.orbit;
-    orbit.setAttribute('aria-label', `Лампа ${number} вокруг головы, вид сверху`);
-    orbit.setAttribute('aria-valuenow', String(Math.floor(active.azimuth) % 360));
-    orbit.setAttribute('aria-valuetext', describeLight(active.azimuth, active.elevation));
+    this.dom.orbit.setAttribute('aria-label', `Лампа ${number} вокруг головы, вид сверху`);
+    this.updateActiveOrbitDom(active.azimuth, active.elevation);
 
     // Две «другие» лампы на схеме: в фиксированном порядке primary, second, third.
     const others = LAMP_SLOTS.filter((slot) => slot !== chosen)
@@ -409,6 +422,32 @@ export class LightPanel {
     for (const slot of LAMP_SLOTS) this.syncTile(slot, state, chosen);
     // «Добавить свет» доступна, пока нет хотя бы одной из ламп 02/03.
     this.dom.add.hidden = Boolean(state.secondLight && state.thirdLight);
+  }
+
+  private updateActiveOrbitDom(azimuth: number, elevation: number): void {
+    const rad = (azimuth * Math.PI) / 180;
+    const unitX = Math.sin(rad);
+    const unitY = Math.cos(rad);
+    const lampX = (SCHEME_CENTER + unitX * SCHEME_ORBIT_RADIUS).toFixed(2);
+    const lampY = (SCHEME_CENTER + unitY * SCHEME_ORBIT_RADIUS).toFixed(2);
+    const rayEndX = (SCHEME_CENTER + unitX * SCHEME_RAY_END_RADIUS).toFixed(2);
+    const rayEndY = (SCHEME_CENTER + unitY * SCHEME_RAY_END_RADIUS).toFixed(2);
+    this.dom.lamp.setAttribute('transform', `translate(${lampX} ${lampY})`);
+    this.dom.ray.setAttribute('x1', lampX);
+    this.dom.ray.setAttribute('y1', lampY);
+    this.dom.ray.setAttribute('x2', rayEndX);
+    this.dom.ray.setAttribute('y2', rayEndY);
+
+    const valueNow = String(Math.floor(azimuth) % 360);
+    if (this.lastOrbitValueNow !== valueNow) {
+      this.lastOrbitValueNow = valueNow;
+      this.dom.orbit.setAttribute('aria-valuenow', valueNow);
+    }
+    const valueText = describeLight(azimuth, elevation);
+    if (this.lastOrbitValueText !== valueText) {
+      this.lastOrbitValueText = valueText;
+      this.dom.orbit.setAttribute('aria-valuetext', valueText);
+    }
   }
 
   private syncTile(slot: LampSlot, state: SceneState, active: LampSlot): void {

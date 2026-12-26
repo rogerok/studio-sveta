@@ -53,7 +53,8 @@ export function sceneValues(state: SceneState): SceneValues {
 }
 
 function lampsEqual(a: LampState | null, b: LampState | null): boolean {
-  if (a === null || b === null) return a === b;
+  if (a === b) return true;
+  if (a === null || b === null) return false;
   return a.azimuth === b.azimuth && a.elevation === b.elevation && lightSettingsEqual(a, b);
 }
 
@@ -61,11 +62,13 @@ function choicesEqual(
   a: { id: string; color: string } | null,
   b: { id: string; color: string } | null,
 ): boolean {
-  if (a === null || b === null) return a === b;
+  if (a === b) return true;
+  if (a === null || b === null) return false;
   return a.id === b.id && a.color === b.color;
 }
 
 export function valuesEqual(a: SceneValues, b: SceneValues): boolean {
+  if (a === b) return true;
   if (
     a.version !== b.version ||
     a.yaw !== b.yaw ||
@@ -78,9 +81,9 @@ export function valuesEqual(a: SceneValues, b: SceneValues): boolean {
     a.subject !== b.subject ||
     !choicesEqual(a.backdrop, b.backdrop) ||
     !choicesEqual(a.surface, b.surface) ||
-    !analysisSettingsEqual(a.analysis, b.analysis) ||
-    !compositionSettingsEqual(a.composition, b.composition) ||
-    !lightSettingsEqual(a.primaryLight, b.primaryLight) ||
+    (a.analysis !== b.analysis && !analysisSettingsEqual(a.analysis, b.analysis)) ||
+    (a.composition !== b.composition && !compositionSettingsEqual(a.composition, b.composition)) ||
+    (a.primaryLight !== b.primaryLight && !lightSettingsEqual(a.primaryLight, b.primaryLight)) ||
     !lampsEqual(a.secondLight, b.secondLight) ||
     !lampsEqual(a.thirdLight, b.thirdLight)
   ) {
@@ -89,14 +92,17 @@ export function valuesEqual(a: SceneValues, b: SceneValues): boolean {
   return true;
 }
 
-/** Совпадают ли изменяемые параметры двух состояний (флаг hasRotated не сравнивается). */
+/**
+ * Совпадают ли изменяемые параметры двух состояний (флаг hasRotated не
+ * сравнивается). Поля сравниваются напрямую без клонирования снимков.
+ */
 export function sceneValuesEqual(a: SceneState, b: SceneState): boolean {
-  return valuesEqual(sceneValues(a), sceneValues(b));
+  return valuesEqual(a, b);
 }
 
 /** Независимая копия снимка — защищает историю от внешних мутаций. */
 export function copySceneState(state: SceneState): SceneState {
-  return withSceneValues(state, sceneValues(state));
+  return withSceneValues(state, state);
 }
 
 /** Применяет снимок значений к текущему состоянию, сохраняя hasRotated. */
@@ -159,7 +165,7 @@ export class SceneHistory {
   undo(current: SceneState): SceneState | null {
     const previous = this.entries.pop();
     if (!previous) return null;
-    return withSceneValues(current, sceneValues(previous));
+    return withSceneValues(current, previous);
   }
 
   /** Верхний снимок без снятия со стека (копия) — для проверок и отладки. */

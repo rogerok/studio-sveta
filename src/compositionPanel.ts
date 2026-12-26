@@ -479,16 +479,106 @@ function arcPath(a: Point, b: Point): string | null {
   return `M ${refX.toFixed(2)} ${refY.toFixed(2)} A ${radius.toFixed(2)} ${radius.toFixed(2)} 0 0 ${sweep} ${endX.toFixed(2)} ${endY.toFixed(2)}`;
 }
 
+interface CachedOverlaySighting {
+  ax: number;
+  ay: number;
+  bx: number;
+  by: number;
+  draft: boolean;
+  snapped: boolean;
+  axisLabel: SightingAxisLabel | null;
+}
+
+interface CachedOverlaySample {
+  x: number;
+  y: number;
+  hex: string;
+}
+
+interface CachedOverlayRender {
+  width: number;
+  height: number;
+  guide: GuideId;
+  frame: FrameFormat;
+  interactive: boolean;
+  sighting: CachedOverlaySighting | null;
+  sample: CachedOverlaySample | null;
+  viewBox: string;
+  childCount: number;
+  firstChild: SVGElement | null;
+  lastChild: SVGElement | null;
+}
+
+const overlayRenderCache = new WeakMap<SVGSVGElement, CachedOverlayRender>();
+
+function overlayInputMatchesCache(
+  input: CompositionOverlayInput,
+  width: number,
+  height: number,
+  cached: CachedOverlayRender,
+): boolean {
+  if (
+    cached.width !== width ||
+    cached.height !== height ||
+    cached.guide !== input.guide ||
+    cached.frame !== input.frame ||
+    cached.interactive !== Boolean(input.interactive)
+  ) {
+    return false;
+  }
+  const sighting = input.sighting;
+  if (cached.sighting === null || sighting === null) {
+    if (cached.sighting !== sighting) return false;
+  } else {
+    const snapped = sighting.snapped === true;
+    const axisLabel = snapped ? (sighting.axisLabel ?? null) : null;
+    if (
+      cached.sighting.ax !== sighting.a.x ||
+      cached.sighting.ay !== sighting.a.y ||
+      cached.sighting.bx !== sighting.b.x ||
+      cached.sighting.by !== sighting.b.y ||
+      cached.sighting.draft !== sighting.draft ||
+      cached.sighting.snapped !== snapped ||
+      cached.sighting.axisLabel !== axisLabel
+    ) {
+      return false;
+    }
+  }
+  const sample = input.sample;
+  if (cached.sample === null || sample === null) {
+    if (cached.sample !== sample) return false;
+  } else if (
+    cached.sample.x !== sample.x ||
+    cached.sample.y !== sample.y ||
+    cached.sample.hex !== sample.hex
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function overlayDomMatchesCache(svg: SVGSVGElement, cached: CachedOverlayRender): boolean {
+  if (svg.getAttribute('viewBox') !== cached.viewBox) return false;
+  const nodes = svg.childNodes ?? svg.children;
+  if (!nodes || nodes.length !== cached.childCount) return false;
+  if (cached.childCount === 0) return true;
+  return nodes[0] === cached.firstChild && nodes[cached.childCount - 1] === cached.lastChild;
+}
+
 /**
- * Полностью перерисовывает содержимое оверлея. Вызывается main.ts только
- * при смене настроек/инструмента/движении указателя и при ресайзе — не на
- * каждом кадре сцены.
+ * Перерисовывает содержимое оверлея. Повторные вызовы с тем же входом и
+ * нетронутым SVG пропускаются без пересоздания DOM (`replaceChildren`).
  */
 export function drawCompositionOverlay(svg: SVGSVGElement, input: CompositionOverlayInput): void {
   const width = Math.max(1, input.width);
   const height = Math.max(1, input.height);
+  const cached = overlayRenderCache.get(svg);
+  if (cached && overlayInputMatchesCache(input, width, height, cached) && overlayDomMatchesCache(svg, cached)) {
+    return;
+  }
+  const viewBox = `0 0 ${width} ${height}`;
   const fullRect: Rect = { x: 0, y: 0, width, height };
-  svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+  svg.setAttribute('viewBox', viewBox);
   const children: SVGElement[] = [];
 
   // Прозрачный прямоугольник на весь viewBox: гарантирует, что pointerdown
@@ -612,4 +702,36 @@ export function drawCompositionOverlay(svg: SVGSVGElement, input: CompositionOve
   }
 
   svg.replaceChildren(...children);
+
+  const sighting = input.sighting;
+  const snapped = sighting?.snapped === true;
+  overlayRenderCache.set(svg, {
+    width,
+    height,
+    guide: input.guide,
+    frame: input.frame,
+    interactive: Boolean(input.interactive),
+    sighting: sighting
+      ? {
+          ax: sighting.a.x,
+          ay: sighting.a.y,
+          bx: sighting.b.x,
+          by: sighting.b.y,
+          draft: sighting.draft,
+          snapped,
+          axisLabel: snapped ? (sighting.axisLabel ?? null) : null,
+        }
+      : null,
+    sample: input.sample
+      ? {
+          x: input.sample.x,
+          y: input.sample.y,
+          hex: input.sample.hex,
+        }
+      : null,
+    viewBox,
+    childCount: children.length,
+    firstChild: children[0] ?? null,
+    lastChild: children[children.length - 1] ?? null,
+  });
 }

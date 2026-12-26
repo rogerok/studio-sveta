@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { DEFAULT_ANALYSIS } from '../src/analysis';
 import {
   HISTORY_LIMIT,
@@ -22,6 +22,9 @@ import {
   withAzimuth,
   withBackdrop,
   withBackdropColor,
+  withCompositionFrame,
+  withCompositionGuide,
+  withCompositionSilhouette,
   withElevation,
   withHasRotated,
   withLightColor,
@@ -902,5 +905,179 @@ describe('свободное кадрирование и история отме
     expect(restored.zoom).toBe(1.9);
     expect(restored.panX).toBe(2);
     expect(restored.panY).toBe(-1);
+  });
+});
+
+describe('sceneValuesEqual: без клонирования и с полным покрытием полей', () => {
+  it('совпадает по семантике с valuesEqual(sceneValues(a), sceneValues(b)) для всех полей, включая composition, backdrop и surface', () => {
+    let base = withAddedThirdLight(withAddedSecondLight(createDefaultState()));
+    base = withBackdropColor(withBackdrop(base, 'velvet'), '#334455');
+    base = withSurfaceColor(withSurface(base, 'wood_dark'), '#554433');
+    base = withAnalysisMirror(
+      withAnalysisSquint(withAnalysisThreshold(withAnalysisMode(base, 'tones5'), 60), 20),
+      true,
+    );
+    base = withCompositionSilhouette(
+      withCompositionFrame(withCompositionGuide(base, 'thirds'), '4:5'),
+      true,
+    );
+
+    const equalVariants: SceneState[] = [
+      base,
+      copySceneState(base),
+      withHasRotated(base),
+      { ...copySceneState(base), hasRotated: !base.hasRotated },
+    ];
+    for (const candidate of equalVariants) {
+      expect(sceneValuesEqual(base, candidate)).toBe(true);
+      expect(sceneValuesEqual(base, candidate)).toBe(valuesEqual(sceneValues(base), sceneValues(candidate)));
+    }
+
+    const differingVariants: Array<[string, SceneState]> = [
+      ['yaw', { ...base, yaw: base.yaw + 1 }],
+      ['pitch', { ...base, pitch: base.pitch + 1 }],
+      ['zoom', { ...base, zoom: 1.2 }],
+      ['panX', { ...base, panX: 0.5 }],
+      ['panY', { ...base, panY: -0.5 }],
+      ['azimuth', withAzimuth(base, base.azimuth + 5)],
+      ['elevation', withElevation(base, base.elevation - 5)],
+      ['subject', withSubject(base, 'david')],
+      ['backdrop id', withBackdrop(base, 'plaster')],
+      ['backdrop color', withBackdropColor(base, '#112233')],
+      ['backdrop null', withBackdrop(base, null)],
+      ['surface id', withSurface(base, 'marble')],
+      ['surface color', withSurfaceColor(base, '#667788')],
+      ['surface null', withSurface(base, null)],
+      ['analysis mode', withAnalysisMode(base, 'bw')],
+      ['analysis threshold', withAnalysisThreshold(base, 40)],
+      ['analysis squint', withAnalysisSquint(base, 10)],
+      ['analysis mirrored', withAnalysisMirror(base, false)],
+      ['composition guide', withCompositionGuide(base, 'golden')],
+      ['composition frame', withCompositionFrame(base, '16:9')],
+      ['composition silhouette', withCompositionSilhouette(base, false)],
+      ['primaryLight enabled', withLightEnabled(base, 'primary', false)],
+      ['primaryLight intensity', withLightIntensity(base, 'primary', 150)],
+      ['primaryLight color', withLightColor(base, 'primary', '#123456')],
+      ['primaryLight type', withLightType(base, 'primary', 'spot')],
+      ['primaryLight modifier', withLightModifier(base, 'primary', 'beauty')],
+      ['secondLight azimuth', withAzimuth(base, 15, 'second')],
+      ['secondLight elevation', withElevation(base, 5, 'second')],
+      ['secondLight enabled', withLightEnabled(base, 'second', false)],
+      ['secondLight intensity', withLightIntensity(base, 'second', 80)],
+      ['secondLight color', withLightColor(base, 'second', '#abcdef')],
+      ['secondLight type', withLightType(base, 'second', 'bulb')],
+      ['secondLight modifier', withLightModifier(base, 'second', 'octabox')],
+      ['secondLight null', withRemovedSecondLight(base)],
+      ['thirdLight azimuth', withAzimuth(base, 25, 'third')],
+      ['thirdLight elevation', withElevation(base, -5, 'third')],
+      ['thirdLight enabled', withLightEnabled(base, 'third', false)],
+      ['thirdLight intensity', withLightIntensity(base, 'third', 55)],
+      ['thirdLight color', withLightColor(base, 'third', 'cool')],
+      ['thirdLight type', withLightType(base, 'third', 'spot')],
+      ['thirdLight modifier', withLightModifier(base, 'third', 'softbox')],
+      ['thirdLight null', withRemovedThirdLight(base)],
+    ];
+
+    for (const [label, variant] of differingVariants) {
+      expect(sceneValuesEqual(base, variant), label).toBe(false);
+      expect(sceneValuesEqual(variant, base), `${label} (sym)`).toBe(false);
+      expect(sceneValuesEqual(base, variant), `${label} === legacy`).toBe(
+        valuesEqual(sceneValues(base), sceneValues(variant)),
+      );
+    }
+  });
+
+  it('не клонирует вложенные объекты (ownKeys = 0), не читает hasRotated и мгновенно отсекает одинаковые ссылки', () => {
+    let raw = withAddedThirdLight(withAddedSecondLight(createDefaultState()));
+    raw = withBackdrop(raw, 'velvet');
+    raw = withSurface(raw, 'wood_light');
+
+    const ownKeysSpy = vi.fn();
+    const readHasRotated = vi.fn();
+    const nestedGetSpy = vi.fn();
+
+    const wrapNested = <T extends object>(obj: T): T =>
+      new Proxy(obj, {
+        ownKeys(target) {
+          ownKeysSpy();
+          return Reflect.ownKeys(target);
+        },
+        get(target, prop, receiver) {
+          nestedGetSpy(prop);
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+
+    const wrapState = (s: SceneState): SceneState =>
+      new Proxy(s, {
+        ownKeys(target) {
+          ownKeysSpy();
+          return Reflect.ownKeys(target);
+        },
+        get(target, prop, receiver) {
+          if (prop === 'hasRotated') readHasRotated();
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+
+    const sharedPrimary = wrapNested({ ...raw.primaryLight });
+    const sharedSecond = wrapNested({ ...raw.secondLight! });
+    const sharedThird = wrapNested({ ...raw.thirdLight! });
+    const sharedBackdrop = wrapNested({ ...raw.backdrop! });
+    const sharedSurface = wrapNested({ ...raw.surface! });
+    const sharedAnalysis = wrapNested({ ...raw.analysis });
+    const sharedComposition = wrapNested({ ...raw.composition });
+
+    const a = wrapState({
+      ...raw,
+      primaryLight: sharedPrimary,
+      secondLight: sharedSecond,
+      thirdLight: sharedThird,
+      backdrop: sharedBackdrop,
+      surface: sharedSurface,
+      analysis: sharedAnalysis,
+      composition: sharedComposition,
+    });
+    // Другой верхний объект с тем же набором вложенных ссылок (типичный кадр анимации/hasRotated).
+    const b = wrapState({
+      ...raw,
+      hasRotated: true,
+      primaryLight: sharedPrimary,
+      secondLight: sharedSecond,
+      thirdLight: sharedThird,
+      backdrop: sharedBackdrop,
+      surface: sharedSurface,
+      analysis: sharedAnalysis,
+      composition: sharedComposition,
+    });
+
+    // 1. Одинаковая ссылка — мгновенный выход без чтения полей.
+    expect(sceneValuesEqual(a, a)).toBe(true);
+    expect(ownKeysSpy).not.toHaveBeenCalled();
+    expect(readHasRotated).not.toHaveBeenCalled();
+    expect(nestedGetSpy).not.toHaveBeenCalled();
+
+    // 2. Разные верхние объекты с общими вложенными ссылками — без клонирования и обхода вложенных полей.
+    expect(sceneValuesEqual(a, b)).toBe(true);
+    expect(ownKeysSpy).not.toHaveBeenCalled();
+    expect(readHasRotated).not.toHaveBeenCalled();
+    expect(nestedGetSpy).not.toHaveBeenCalled();
+
+    // 3. Полностью независимые вложенные копии — сравнение по значениям без spread-клонов (ownKeys = 0).
+    const independent = copySceneState(raw);
+    const wrappedIndependent = wrapState({
+      ...independent,
+      primaryLight: wrapNested(independent.primaryLight),
+      secondLight: wrapNested(independent.secondLight!),
+      thirdLight: wrapNested(independent.thirdLight!),
+      backdrop: wrapNested(independent.backdrop!),
+      surface: wrapNested(independent.surface!),
+      analysis: wrapNested(independent.analysis),
+      composition: wrapNested(independent.composition),
+    });
+    expect(sceneValuesEqual(a, wrappedIndependent)).toBe(true);
+    expect(ownKeysSpy).not.toHaveBeenCalled();
+    expect(readHasRotated).not.toHaveBeenCalled();
+    expect(nestedGetSpy).toHaveBeenCalled();
   });
 });
