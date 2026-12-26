@@ -104,7 +104,7 @@ import {
 import { drawStudyOverlay } from './compositionExport';
 import { prefersTouchQuality } from './quality';
 import { StudioScene, type SceneErrorKind } from './renderer';
-import { ScenePanel } from './scenePanel';
+import { ScenePanel, type ScenePickerOperationKind } from './scenePanel';
 import { getBackdrop, getSurface } from './environment';
 import { getSubject, isSubjectId, type SubjectId } from './subjects';
 import {
@@ -166,7 +166,18 @@ const COMPOSITION_HINT_MOUSE =
 
 const LIVE_UNDO = 'Изменение отменено';
 
-type OperationSource = LightOperationKind | AnalysisOperationKind | 'canvas' | 'animation' | 'picker';
+type PanelOperationSource = LightOperationKind | AnalysisOperationKind | ScenePickerOperationKind;
+type OperationSource = PanelOperationSource | 'canvas' | 'animation';
+
+const PANEL_OPERATION_SOURCES: readonly PanelOperationSource[] = [
+  'orbit',
+  'height',
+  'brightness',
+  'threshold',
+  'squint',
+  'backdrop-picker',
+  'surface-picker',
+];
 /** Какая панель открыта сейчас: «Свет», «Модель» или «Анализ». Одновременно только одна. */
 type PanelKind = 'light' | 'model' | 'analysis';
 
@@ -971,7 +982,7 @@ function showFatal(kind: SceneErrorKind): void {
   // Бег лампы не должен пережить фатальную ошибку: останавливаем и фиксируем
   // накопленный шаг истории (если он есть), затем гасим всё остальное.
   stopLightAnimation();
-  scenePanel?.endAllPickers();
+  endPanelOperations();
   // Этап 23: фатальная ошибка снимает инструменты композиции, линию/пробу и оверлей.
   compositionPanel?.deactivateTools();
   cancelCompositionPointer();
@@ -1075,6 +1086,20 @@ function endContinuous(source: OperationSource): void {
   const base = operationBase;
   operationBase = null;
   if (base) commitOperation(base, state);
+}
+
+/**
+ * Закрывает все непрерывные операции панелей (ползунки, схема света, пикеры)
+ * и гарантирует, что панельные источники не остаются в activeSources (не
+ * затрагивая возможный активный жест холста 'canvas').
+ */
+function endPanelOperations(): void {
+  lightPanel?.endActiveOperations();
+  analysisPanel?.endActiveOperations();
+  scenePanel?.endAllPickers();
+  for (const source of PANEL_OPERATION_SOURCES) {
+    endContinuous(source);
+  }
 }
 
 /** Закрывает серию wheel-событий (по паузе или перед другим действием). */
@@ -2438,9 +2463,9 @@ function openPanelKind(kind: PanelKind): void {
 
 function closePanel(returnFocus = true): void {
   if (!panelOpen) return;
-  // «Готово»/Escape закрывают панель — анимация не должна идти без неё.
+  // «Готово»/Escape закрывают панель — анимация и операции панели не должны её пережить.
   if (lightAnimation) stopLightAnimation();
-  scenePanel?.endAllPickers();
+  endPanelOperations();
   // Этап 23: закрытие панели снимает активный инструмент, линию/пробу и
   // readout; сохранённые направляющие, рамка и силуэт остаются.
   compositionPanel?.deactivateTools();
@@ -2472,7 +2497,7 @@ function chooseSubject(id: SubjectId): void {
 
 function enterDrawingMode(): void {
   if (!ready || fatalShown || subjectLoading || drawingMode.active) return;
-  scenePanel?.endAllPickers();
+  endPanelOperations();
   // Этап 23: «Для рисования» — чистый кадр. Активный инструмент, линия и
   // проба снимаются; оверлей скрыт в renderUi, силуэт временно выключается
   // через scene.setStudyAidsVisible(false) и возвращается после выхода.
@@ -2641,11 +2666,15 @@ function boot(): void {
   refreshLayout();
   window.addEventListener('resize', refreshLayout);
   window.addEventListener('orientationchange', refreshLayout);
-  // «Зажатый» Пробел не должен пережить уход со вкладки, сворачивание или blur.
-  window.addEventListener('blur', resetSpacePan);
-  window.addEventListener('pagehide', resetSpacePan);
+  // «Зажатый» Пробел и незавершённые операции панелей не должны пережить уход со вкладки/blur.
+  const onWindowSuspend = (): void => {
+    resetSpacePan();
+    endPanelOperations();
+  };
+  window.addEventListener('blur', onWindowSuspend);
+  window.addEventListener('pagehide', onWindowSuspend);
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') resetSpacePan();
+    if (document.visibilityState === 'hidden') onWindowSuspend();
   });
   if (coarsePointerQuery) {
     const onPointerKindChange = (): void => refreshLayout();
