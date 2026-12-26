@@ -593,4 +593,55 @@ describe('PBR-рецепты материалов окружения', () => {
     expect(mDispose).toHaveBeenCalledTimes(1);
     lib0.dispose();
   });
+
+  it('onDisposeMaterial вызывается синхронно при смене семейства, оттенка, releaseSlot и dispose, но не при смене цвета (#10)', () => {
+    const disposed: THREE.MeshPhysicalMaterial[] = [];
+    const lib = new EnvironmentMaterialLibrary(16, 2, DEFAULT_MAX_CACHED_FAMILIES, (material) => {
+      disposed.push(material);
+    });
+
+    const m1 = lib.acquire('backdrop', 'paper', 'default', '#eceae4');
+    expect(disposed).toEqual([]);
+
+    // Смена цвета того же семейства переиспользует материал — onDisposeMaterial не вызывается.
+    const m1Recolored = lib.acquire('backdrop', 'paper', 'default', '#b0a89c');
+    expect(m1Recolored).toBe(m1);
+    expect(disposed).toEqual([]);
+
+    // Смена семейства освобождает прежний материал и сразу уведомляет коллбэк.
+    const m2 = lib.acquire('backdrop', 'concrete', 'default', '#a8a59e');
+    expect(m2).not.toBe(m1);
+    expect(disposed).toEqual([m1]);
+
+    // Смена варианта дерева (wood_light -> wood_dark) освобождает прежний материал.
+    const s1 = lib.acquire('surface', 'wood', 'wood_light', '#c8a472');
+    const s2 = lib.acquire('surface', 'wood', 'wood_dark', '#6b452c');
+    expect(s2).not.toBe(s1);
+    expect(disposed).toEqual([m1, s1]);
+
+    // 30+ переключений фона и поверхности — каждый освобождённый материал уведомляется ровно один раз,
+    // а LRU-кэш остаётся ограничен DEFAULT_MAX_CACHED_FAMILIES.
+    const families: MaterialFamily[] = ['paper', 'plaster', 'concrete', 'brick', 'stone', 'linen', 'velvet', 'satin', 'marble'];
+    const beforeLoop = disposed.length;
+    for (let i = 0; i < 32; i += 1) {
+      const f = families[i % families.length]!;
+      lib.acquire('backdrop', f, 'default', '#c0bbb2');
+      expect(lib.cachedFamilies).toBeLessThanOrEqual(DEFAULT_MAX_CACHED_FAMILIES);
+    }
+    expect(disposed.length).toBe(beforeLoop + 32);
+
+    // releaseSlot освобождает активный слот; повторный releaseSlot того же слота — no-op.
+    const countBeforeRelease = disposed.length;
+    lib.releaseSlot('backdrop');
+    expect(disposed.length).toBe(countBeforeRelease + 1);
+    lib.releaseSlot('backdrop');
+    expect(disposed.length).toBe(countBeforeRelease + 1);
+
+    // dispose() уведомляет оставшийся активный слот (surface).
+    lib.dispose();
+    expect(disposed.length).toBe(countBeforeRelease + 2);
+    expect(disposed[disposed.length - 1]).toBe(s2);
+    expect(lib.activeMaterials).toBe(0);
+    expect(lib.cachedFamilies).toBe(0);
+  });
 });
