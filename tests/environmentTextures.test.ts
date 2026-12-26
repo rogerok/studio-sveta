@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import * as THREE from 'three';
 import { BACKDROPS, SURFACES, type MaterialFamily } from '../src/environment';
 import {
+  DEFAULT_MAX_CACHED_FAMILIES,
   EnvironmentMaterialLibrary,
   NORMAL_STRENGTH,
   applyEnvironmentColor,
@@ -416,21 +417,180 @@ describe('PBR-рецепты материалов окружения', () => {
     expect(velvet).not.toBe(a);
     expect(lib.activeMaterials).toBe(2);
     expect(lib.cachedFamilies).toBe(2);
-    // Смена семейства поверхности освобождает plaster полностью.
+    // Смена семейства поверхности освобождает материал, а карты plaster остаются в LRU-кэше.
     const marble = lib.acquire('surface', 'marble', 'default', '#e4e0d8');
     expect(marble).not.toBe(table);
     expect(lib.activeMaterials).toBe(2);
-    expect(lib.cachedFamilies).toBe(2);
-    // Дерево-вариант: смена wood_light → wood_dark пересоздаёт материал (другой рецепт).
+    expect(lib.cachedFamilies).toBe(3);
+    // Дерево-вариант: смена wood_light → wood_dark пересоздаёт материал, но переиспользует карты wood.
     const light = lib.acquire('surface', 'wood', 'wood_light', '#c8a472');
+    const woodMap = light.map;
     const dark = lib.acquire('surface', 'wood', 'wood_dark', '#6b452c');
     expect(dark).not.toBe(light);
     expect(dark.name).toBe('Env:wood_dark');
+    expect(dark.map).toBe(woodMap);
     expect(lib.activeMaterials).toBe(2);
-    expect(lib.cachedFamilies).toBe(2);
-    // Отпускание слота без замены и полный dispose очищают кэш.
+    expect(lib.cachedFamilies).toBe(DEFAULT_MAX_CACHED_FAMILIES);
+    // Полный dispose освобождает и активные слоты, и весь LRU-кэш.
     lib.dispose();
     expect(lib.activeMaterials).toBe(0);
     expect(lib.cachedFamilies).toBe(0);
+  });
+
+  it('LRU-кэш мгновенно переиспользует текстуры при переключении туда-обратно (Undo)', () => {
+    const lib = new EnvironmentMaterialLibrary(16, 2);
+    const marble1 = lib.acquire('backdrop', 'marble', 'default', '#e4e0d8');
+    const detailSpy = vi.spyOn(marble1.map!, 'dispose');
+    const normalSpy = vi.spyOn(marble1.normalMap!, 'dispose');
+    const roughSpy = vi.spyOn(marble1.roughnessMap!, 'dispose');
+    const marbleMaps = {
+      detail: marble1.map,
+      normal: marble1.normalMap,
+      roughness: marble1.roughnessMap,
+    };
+
+    const concrete1 = lib.acquire('backdrop', 'concrete', 'default', '#b4b1aa');
+    expect(concrete1.map).not.toBe(marbleMaps.detail);
+    expect(lib.cachedFamilies).toBe(2);
+    expect(detailSpy).not.toHaveBeenCalled();
+    expect(normalSpy).not.toHaveBeenCalled();
+    expect(roughSpy).not.toHaveBeenCalled();
+
+    // Возврат (Undo) к marble — получает те же DataTexture без перегенерации и dispose.
+    const marble2 = lib.acquire('backdrop', 'marble', 'default', '#e4e0d8');
+    expect(marble2).not.toBe(marble1);
+    expect(marble2.map).toBe(marbleMaps.detail);
+    expect(marble2.normalMap).toBe(marbleMaps.normal);
+    expect(marble2.roughnessMap).toBe(marbleMaps.roughness);
+    expect(lib.cachedFamilies).toBe(2);
+    expect(detailSpy).not.toHaveBeenCalled();
+
+    lib.dispose();
+    expect(detailSpy).toHaveBeenCalledTimes(1);
+    expect(normalSpy).toHaveBeenCalledTimes(1);
+    expect(roughSpy).toHaveBeenCalledTimes(1);
+    expect(lib.cachedFamilies).toBe(0);
+  });
+
+  it('LRU-кэш вытесняет и освобождает наиболее давнее простаивающее семейство сверх лимита', () => {
+    const lib = new EnvironmentMaterialLibrary(16, 2); // лимит по умолчанию = 4
+    const spies = new Map<MaterialFamily, { detail: ReturnType<typeof vi.spyOn>; normal: ReturnType<typeof vi.spyOn>; roughness: ReturnType<typeof vi.spyOn>; map: THREE.Texture | null }>();
+    const track = (family: MaterialFamily, material: THREE.MeshPhysicalMaterial) => {
+      spies.set(family, {
+        detail: vi.spyOn(material.map!, 'dispose'),
+        normal: vi.spyOn(material.normalMap!, 'dispose'),
+        roughness: vi.spyOn(material.roughnessMap!, 'dispose'),
+        map: material.map,
+      });
+    };
+
+    track('paper', lib.acquire('backdrop', 'paper', 'default', '#eceae4'));
+    track('plaster', lib.acquire('backdrop', 'plaster', 'default', '#e6dfd2'));
+    track('concrete', lib.acquire('backdrop', 'concrete', 'default', '#c8c5be'));
+    track('brick', lib.acquire('backdrop', 'brick', 'default', '#a86454'));
+    expect(lib.cachedFamilies).toBe(4);
+    for (const s of spies.values()) {
+      expect(s.detail).not.toHaveBeenCalled();
+      expect(s.normal).not.toHaveBeenCalled();
+      expect(s.roughness).not.toHaveBeenCalled();
+    }
+
+    // 5-е семейство превышает лимит 4 → paper (самое давнее простаивающее) вытесняется и освобождается.
+    track('marble', lib.acquire('backdrop', 'marble', 'default', '#e4e0d8'));
+    expect(lib.cachedFamilies).toBe(4);
+    expect(spies.get('paper')!.detail).toHaveBeenCalledTimes(1);
+    expect(spies.get('paper')!.normal).toHaveBeenCalledTimes(1);
+    expect(spies.get('paper')!.roughness).toHaveBeenCalledTimes(1);
+    for (const kept of ['plaster', 'concrete', 'brick', 'marble'] as const) {
+      expect(spies.get(kept)!.detail).not.toHaveBeenCalled();
+    }
+
+    // Повторный выбор вытесненного paper строит свежие текстуры.
+    const freshPaper = lib.acquire('backdrop', 'paper', 'default', '#eceae4');
+    expect(freshPaper.map).not.toBe(spies.get('paper')!.map);
+    expect(lib.cachedFamilies).toBe(4);
+    // При этом вытеснен plaster (следующий по давности).
+    expect(spies.get('plaster')!.detail).toHaveBeenCalledTimes(1);
+    expect(spies.get('plaster')!.normal).toHaveBeenCalledTimes(1);
+    expect(spies.get('plaster')!.roughness).toHaveBeenCalledTimes(1);
+
+    // Полный dispose освобождает все оставшиеся активные и простаивающие текстуры без двойного dispose.
+    lib.dispose();
+    expect(lib.activeMaterials).toBe(0);
+    expect(lib.cachedFamilies).toBe(0);
+    for (const s of spies.values()) {
+      expect(s.detail).toHaveBeenCalledTimes(1);
+      expect(s.normal).toHaveBeenCalledTimes(1);
+      expect(s.roughness).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('попадание в LRU-кэш обновляет свежесть, а активные слоты никогда не вытесняются', () => {
+    const lib = new EnvironmentMaterialLibrary(16, 2, 3);
+    const paper1 = lib.acquire('backdrop', 'paper', 'default', '#eceae4');
+    const paperMap = paper1.map;
+    const paperDispose = vi.spyOn(paper1.map!, 'dispose');
+
+    const plaster1 = lib.acquire('backdrop', 'plaster', 'default', '#e6dfd2');
+    const plasterDispose = vi.spyOn(plaster1.map!, 'dispose');
+
+    lib.acquire('backdrop', 'concrete', 'default', '#c8c5be');
+    expect(lib.cachedFamilies).toBe(3);
+
+    // Попадание по paper обновляет его свежесть: самым давним становится plaster.
+    const paper2 = lib.acquire('backdrop', 'paper', 'default', '#eceae4');
+    expect(paper2.map).toBe(paperMap);
+    expect(paperDispose).not.toHaveBeenCalled();
+
+    // Новое семейство marble должно вытеснить plaster, а не paper.
+    lib.acquire('backdrop', 'marble', 'default', '#e4e0d8');
+    expect(lib.cachedFamilies).toBe(3);
+    expect(plasterDispose).toHaveBeenCalledTimes(1);
+    expect(paperDispose).not.toHaveBeenCalled();
+
+    // paper всё ещё в кэше.
+    const paper3 = lib.acquire('backdrop', 'paper', 'default', '#eceae4');
+    expect(paper3.map).toBe(paperMap);
+
+    // Активное семейство на backdrop (paper) не вытесняется, даже когда surface перебирает много семейств.
+    for (const family of ['stone', 'linen', 'velvet', 'satin', 'wood'] as const) {
+      lib.acquire('surface', family, 'default', '#c0b8aa');
+      expect(lib.cachedFamilies).toBe(3);
+      expect(paperDispose).not.toHaveBeenCalled();
+    }
+    lib.dispose();
+    expect(paperDispose).toHaveBeenCalledTimes(1);
+    expect(lib.cachedFamilies).toBe(0);
+  });
+
+  it('при лимите меньше числа активных слотов (1 или 0) активные не вытесняются, а освобождаются при releaseSlot', () => {
+    const lib1 = new EnvironmentMaterialLibrary(16, 2, 1);
+    const bg = lib1.acquire('backdrop', 'paper', 'default', '#eceae4');
+    const surf = lib1.acquire('surface', 'plaster', 'default', '#e6dfd2');
+    const bgDispose = vi.spyOn(bg.map!, 'dispose');
+    const surfDispose = vi.spyOn(surf.map!, 'dispose');
+    // Оба слота активны (refs > 0), поэтому кэш держит 2 семейства несмотря на лимит 1.
+    expect(lib1.cachedFamilies).toBe(2);
+    expect(bgDispose).not.toHaveBeenCalled();
+    expect(surfDispose).not.toHaveBeenCalled();
+
+    // Как только backdrop освобождается, его текстуры сразу вытесняются до лимита 1.
+    lib1.releaseSlot('backdrop');
+    expect(lib1.cachedFamilies).toBe(1);
+    expect(bgDispose).toHaveBeenCalledTimes(1);
+    expect(surfDispose).not.toHaveBeenCalled();
+    lib1.dispose();
+    expect(surfDispose).toHaveBeenCalledTimes(1);
+    expect(lib1.cachedFamilies).toBe(0);
+
+    // При лимите 0 простаивающие текстуры освобождаются сразу при уходе слота.
+    const lib0 = new EnvironmentMaterialLibrary(16, 2, 0);
+    const m = lib0.acquire('backdrop', 'concrete', 'default', '#b0aea8');
+    const mDispose = vi.spyOn(m.map!, 'dispose');
+    expect(lib0.cachedFamilies).toBe(1);
+    lib0.releaseSlot('backdrop');
+    expect(lib0.cachedFamilies).toBe(0);
+    expect(mDispose).toHaveBeenCalledTimes(1);
+    lib0.dispose();
   });
 });
