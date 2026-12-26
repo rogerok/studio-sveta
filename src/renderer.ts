@@ -76,6 +76,12 @@ import {
   type Rect,
   type RgbColor,
 } from './composition';
+import {
+  evaluateShadowUpdate,
+  hasMissingShadowMap,
+  snapshotSpotLightShadow,
+  type ShadowSceneSnapshot,
+} from './shadowDirty';
 import type { PhotoTone } from './photoExport';
 
 /** Базовая высота головы в условных единицах сцены; от неё считается общий кадр. */
@@ -375,6 +381,7 @@ export class StudioScene {
   private readonly spot: THREE.SpotLight;
   private readonly secondSpot: THREE.SpotLight;
   private readonly thirdSpot: THREE.SpotLight;
+  private readonly shadowSpots: readonly THREE.SpotLight[];
   /** Мягкое заполнение от октобокса/софтбокса: площадной свет без тени. */
   private readonly diffusionPrimary: THREE.RectAreaLight;
   private readonly diffusionSecond: THREE.RectAreaLight;
@@ -458,6 +465,10 @@ export class StudioScene {
   private activeSubject: SubjectId | null = null;
   private activeEntry: CachedSubject | null = null;
   private requestedSubject: SubjectId | null = null;
+  /** Увеличивается при каждой активации модели; входит в сигнатуру карт теней. */
+  private subjectRevision = 0;
+  /** Теневая сигнатура последнего реально отрисованного lit-прохода. */
+  private lastShadowSignature: string | null = null;
   private loading = false;
 
   private state: SceneState = createDefaultState();
@@ -493,6 +504,10 @@ export class StudioScene {
     this.renderer.toneMapping = THREE.NeutralToneMapping;
     this.renderer.toneMappingExposure = LOOK.exposure;
     this.renderer.shadowMap.enabled = true;
+    // Перерисовываем карты теней только при изменении модели, позы, ламп или
+    // отбрасывающего тень окружения (а не при зуме, панорамировании, анализе и пипетке).
+    this.renderer.shadowMap.autoUpdate = false;
+    this.renderer.shadowMap.needsUpdate = false;
     // Классическая карта сравнения глубин с мягким фильтром PCF: без обрывов
     // VSM и без предупреждений о PCFSoftShadowMap в three r187.
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
@@ -655,6 +670,7 @@ export class StudioScene {
     this.thirdSpot = this.createSpot('ThirdSpot');
     this.thirdSpot.visible = false;
     this.thirdSpot.castShadow = false;
+    this.shadowSpots = [this.spot, this.secondSpot, this.thirdSpot];
     this.diffusionPrimary = this.createDiffusion('DiffusionPrimary');
     this.diffusionSecond = this.createDiffusion('DiffusionSecond');
     this.diffusionThird = this.createDiffusion('DiffusionThird');
@@ -760,6 +776,7 @@ export class StudioScene {
     spot.shadow.mapSize.set(this.quality.shadowMapSize, this.quality.shadowMapSize);
     spot.shadow.camera.near = LOOK.shadowNear;
     spot.shadow.camera.far = LOOK.shadowFar;
+    spot.shadow.camera.updateProjectionMatrix();
     spot.shadow.focus = LOOK.shadowFocus;
     spot.shadow.bias = LOOK.shadowBias;
     spot.shadow.normalBias = LOOK.shadowNormalBias;
@@ -948,6 +965,7 @@ export class StudioScene {
     this.pivot.add(entry.group);
     this.activeSubject = id;
     this.activeEntry = entry;
+    this.subjectRevision += 1;
   }
 
   /**
@@ -1476,6 +1494,56 @@ export class StudioScene {
     this.suppressedDithering.clear();
   }
 
+  /** Снимает текущее состояние сцены, определяющее содержимое карт теней. */
+  private captureShadowSnapshot(): ShadowSceneSnapshot {
+    return {
+      subjectRevision: this.subjectRevision,
+      pose: {
+        positionX: this.pivot.position.x,
+        positionY: this.pivot.position.y,
+        positionZ: this.pivot.position.z,
+        rotationX: this.pivot.rotation.x,
+        rotationY: this.pivot.rotation.y,
+        rotationZ: this.pivot.rotation.z,
+      },
+      lamps: [
+        snapshotSpotLightShadow(this.spot),
+        snapshotSpotLightShadow(this.secondSpot),
+        snapshotSpotLightShadow(this.thirdSpot),
+      ],
+      environment: {
+        visible: this.envGroup.visible,
+        backdropCastsShadow: Boolean(this.backdropMesh?.visible && this.backdropMesh.castShadow),
+        backdropKey: this.backdropKey,
+        surfaceCastsShadow: Boolean(this.surfaceMesh?.visible && this.surfaceMesh.castShadow),
+        surfaceKey: this.surfaceKey,
+      },
+    };
+  }
+
+  /**
+   * Выполняет освещённый 3D-проход сцены, обновляя карты теней только при
+   * изменении теневой сигнатуры или отсутствии shadow.map у активной лампы.
+   * Сигнатура фиксируется только после успешного `renderer.render(...)`,
+   * поэтому силуэт и ошибки рендера не «теряют» отложенное обновление теней.
+   */
+  private renderLitScene(camera: THREE.Camera, target: THREE.WebGLRenderTarget | null): void {
+    const snapshot = this.captureShadowSnapshot();
+    const decision = evaluateShadowUpdate(
+      this.lastShadowSignature,
+      snapshot,
+      hasMissingShadowMap(this.shadowSpots),
+    );
+    this.renderer.shadowMap.needsUpdate = decision.needsUpdate;
+    try {
+      this.renderer.setRenderTarget(target);
+      this.renderer.render(this.scene, camera);
+      this.lastShadowSignature = decision.signature;
+    } finally {
+      this.renderer.shadowMap.needsUpdate = false;
+    }
+  }
+
   /**
    * Рисует сцену в текущий буфер рендерера. Без активного анализа это прежний
    * прямой путь (один render в холст). С активным анализом — мишень, при
@@ -1488,8 +1556,7 @@ export class StudioScene {
     }
     if (!this.analysisActive) {
       this.restoreSceneDithering();
-      this.renderer.setRenderTarget(null);
-      this.renderer.render(this.scene, camera);
+      this.renderLitScene(camera, null);
       return;
     }
     this.renderAnalysisToCanvas(camera);
@@ -1510,6 +1577,9 @@ export class StudioScene {
       this.envGroup.visible = false;
       this.lampMarkersGroup.visible = false;
       this.scene.overrideMaterial = this.silhouetteMaterial;
+      // Силуэт не использует тени и не обновляет lastShadowSignature, чтобы
+      // любые сдвиги модели/ламп в силуэте применились при возврате в lit-режим.
+      this.renderer.shadowMap.needsUpdate = false;
       this.renderer.setRenderTarget(null);
       this.renderer.render(this.scene, camera);
     } finally {
@@ -1545,8 +1615,7 @@ export class StudioScene {
     const environmentWasVisible = this.envGroup.visible;
     try {
       if (hideEnvironment) this.envGroup.visible = false;
-      this.renderer.setRenderTarget(this.analysisSceneTarget);
-      this.renderer.render(this.scene, camera);
+      this.renderLitScene(camera, this.analysisSceneTarget);
     } finally {
       this.envGroup.visible = environmentWasVisible;
     }
@@ -1800,6 +1869,7 @@ export class StudioScene {
     // Без preventDefault браузер не попытается восстановить контекст; в любом
     // случае показываем сообщение, чтобы пользователь не смотрел в пустой экран.
     event.preventDefault();
+    this.lastShadowSignature = null;
     if (!this.disposed) this.callbacks.onError('webgl');
   };
 
@@ -1829,6 +1899,7 @@ export class StudioScene {
     }
     this.activeSubject = null;
     this.activeEntry = null;
+    this.lastShadowSignature = null;
     this.scene.remove(this.lampMarkersGroup);
     for (const mesh of Object.values(this.lampMarkerMeshes)) {
       mesh.geometry.dispose();
