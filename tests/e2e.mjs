@@ -12613,6 +12613,7 @@ async function issue3UiState(page) {
       panel: app.dataset.panel,
       panelKind: app.dataset.panelKind,
       canUndo: app.dataset.canUndo,
+      selectedSubject: q('model-panel').dataset.subject,
       loading: {
         hidden: loading.hidden,
         visible:
@@ -12998,10 +12999,20 @@ async function sectionModelLoadingGate() {
         '21Б: при загрузке черепа «Для рисования» и «В Фото» disabled и aria-disabled="true"',
         { drawingStart: during.drawingStart, photoSave: during.photoSave },
       );
+      // PR (#9): пока skull ещё не загружен, в интерфейсе выбран skull и доступна «Отменить»,
+      // но в localStorage остаётся подтверждённая модель david (без зацикливания фатальной ошибки при reload).
       check(
-        stateDuring.subject === 'skull' && during.undoDisabled === false && during.canUndo === 'true',
-        '21Б: состояние уже skull, «Отменить» доступна для отмены выбора',
-        { subject: stateDuring.subject, undoDisabled: during.undoDisabled, canUndo: during.canUndo },
+        during.selectedSubject === 'skull' &&
+          stateDuring.subject === 'david' &&
+          during.undoDisabled === false &&
+          during.canUndo === 'true',
+        '21Б: в UI выбран skull и доступна «Отменить», а в localStorage остаётся подтверждённый david (#9)',
+        {
+          selectedSubject: during.selectedSubject,
+          storedSubject: stateDuring.subject,
+          undoDisabled: during.undoDisabled,
+          canUndo: during.canUndo,
+        },
       );
       const loadingSkull = await diffShots(sceneDavid, await sceneShot(page));
       check(

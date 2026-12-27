@@ -60,9 +60,11 @@ import {
   getLamp,
   lightColorCss,
   resolveLightColorHex,
+  withSubject,
   type LampState,
   type SceneState,
 } from './state';
+import { sceneValuesEqual, type SceneHistory } from './history';
 import { getSubject, type SubjectId } from './subjects';
 import {
   DEFAULT_ANALYSIS,
@@ -391,6 +393,44 @@ function isAbortError(error: unknown): boolean {
   );
 }
 
+/**
+ * Возвращает снимок сцены, безопасный для записи в localStorage (#9).
+ *
+ * Пока вновь выбранная GLB-модель ещё загружается (`state.subject !== confirmedSubject`),
+ * в хранилище записывается последняя подтверждённая модель `confirmedSubject`, чтобы
+ * сбой загрузки или перезагрузка вкладки не зациклили фатальный экран. Если ни одна
+ * модель ещё не была подтверждена (стартовая загрузка), возвращает `null` — запись
+ * пропускается.
+ */
+export function resolvePersistableState(
+  state: SceneState,
+  confirmedSubject: SubjectId | null,
+): SceneState | null {
+  if (confirmedSubject === null) return null;
+  if (state.subject === confirmedSubject) return state;
+  return withSubject(state, confirmedSubject);
+}
+
+/**
+ * Откатывает неудавшийся выбор модели `failedId` → `fallbackId` в состоянии сцены
+ * (не затрагивая остальные параметры) и, если верхний шаг истории отмены был именно
+ * этим неудавшимся переключением, снимает его со стека, чтобы «Отменить» не
+ * оставляло фантомный шаг и не откатывало более раннюю правку (#9).
+ */
+export function rollbackFailedSubjectState(
+  state: SceneState,
+  failedId: SubjectId,
+  fallbackId: SubjectId,
+  history: SceneHistory,
+): SceneState {
+  const next = state.subject === failedId ? withSubject(state, fallbackId) : state;
+  const top = history.peek();
+  if (top && sceneValuesEqual(top, next)) {
+    history.undo(next);
+  }
+  return next;
+}
+
 export interface StudioSceneCallbacks {
   /** Первый кадр с загруженной моделью действительно отрисован. */
   onReady(): void;
@@ -398,6 +438,17 @@ export interface StudioSceneCallbacks {
   onError(kind: SceneErrorKind): void;
   /** Выбранная модель ещё грузится после первого кадра (показать «Загружаем модель…»). */
   onLoadingChange?(loading: boolean): void;
+  /** Модель успешно загружена/построена и активирована на сцене (#9). */
+  onSubjectReady?(id: SubjectId): void;
+  /**
+   * Сбой загрузки новой модели при уже работающей сцене (#9):
+   * `requestedSubject` откачен к `fallbackId`, сцена продолжает работу.
+   */
+  onSubjectLoadError?(failedId: SubjectId, fallbackId: SubjectId): void;
+  /** WebGL-контекст временно потерян; рендер приостановлен до восстановления (#12). */
+  onContextLost?(): void;
+  /** WebGL-контекст восстановлен и GPU-ресурсы пересозданы (#12). */
+  onContextRestored?(): void;
 }
 
 interface CachedSubject {
@@ -423,7 +474,7 @@ export class StudioScene {
   private readonly callbacks: StudioSceneCallbacks;
   private readonly quality: SceneQuality;
   private readonly renderer: THREE.WebGLRenderer;
-  private readonly environmentTarget: THREE.WebGLRenderTarget;
+  private environmentTarget: THREE.WebGLRenderTarget;
   private readonly scene = new THREE.Scene();
   private readonly camera: THREE.PerspectiveCamera;
   private readonly pivot = new THREE.Group();
@@ -482,11 +533,11 @@ export class StudioScene {
   /** Пиксель для gl.readPixels 1×1 (не создаёт мишеней и буферов на каждый замер). */
   private readonly sampledPixel = new Uint8Array(4);
   /** Подтверждённый формат и число выборок MSAA для мишеней «Анализа». */
-  private readonly analysisTargetProfile: AnalysisTargetProfile;
+  private analysisTargetProfile: AnalysisTargetProfile;
   /** Мишень сцены в линейном HDR (полный буфер холста) и две мишени размытия. */
-  private readonly analysisSceneTarget: THREE.WebGLRenderTarget;
-  private readonly analysisBlurA: THREE.WebGLRenderTarget;
-  private readonly analysisBlurB: THREE.WebGLRenderTarget;
+  private analysisSceneTarget: THREE.WebGLRenderTarget;
+  private analysisBlurA: THREE.WebGLRenderTarget;
+  private analysisBlurB: THREE.WebGLRenderTarget;
   /** Промежуточные мишени каскадного уменьшения 2×2 перед размытием. */
   private readonly analysisDownTargets: THREE.WebGLRenderTarget[] = [];
   /** Полноэкранный проход: blur-материал и финальный материал меняются местами. */
@@ -529,6 +580,7 @@ export class StudioScene {
   private height = 1;
   private pixelRatio = 1;
   private announcedReady = false;
+  private contextLost = false;
   private disposed = false;
   private rafId: number | null = null;
 
@@ -551,18 +603,7 @@ export class StudioScene {
       alpha: true,
       powerPreference: 'high-performance',
     });
-    this.renderer.setClearColor(0x000000, 0);
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.toneMapping = THREE.NeutralToneMapping;
-    this.renderer.toneMappingExposure = LOOK.exposure;
-    this.renderer.shadowMap.enabled = true;
-    // Перерисовываем карты теней только при изменении модели, позы, ламп или
-    // отбрасывающего тень окружения (а не при зуме, панорамировании, анализе и пипетке).
-    this.renderer.shadowMap.autoUpdate = false;
-    this.renderer.shadowMap.needsUpdate = false;
-    // Классическая карта сравнения глубин с мягким фильтром PCF: без обрывов
-    // VSM и без предупреждений о PCFSoftShadowMap в three r187.
-    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    this.configureRendererState();
 
     // D-08 / #13: half-float и MSAA мишеней включаются только после проверки
     // возможностей GPU именно для RGBA16F (getInternalformatParameter + проба
@@ -570,63 +611,11 @@ export class StudioScene {
     // Без поддержки — откат к samples: 0 или 8-битным мишеням без чёрного кадра.
     const gl = this.renderer.getContext() as WebGL2RenderingContext;
     this.analysisTargetProfile = probeAnalysisTargetProfile(gl, this.quality);
-    const analysisType = this.analysisTargetProfile.halfFloat
-      ? THREE.HalfFloatType
-      : THREE.UnsignedByteType;
-
-    // Режим «Анализ»: сцена идёт в линейную мишень (half-float или 8-битный
-    // fallback), затем blur- и финальный проходы. Полноэкранный проход не
-    // использует tone mapping three (его формулы перенесены в ANALYSIS_FINAL_FRAGMENT).
-    this.analysisSceneTarget = new THREE.WebGLRenderTarget(1, 1, {
-      type: analysisType,
-      format: THREE.RGBAFormat,
-      depthBuffer: true,
-      stencilBuffer: false,
-      // MSAA только при подтверждённой поддержке RGBA16F и полноте MSAA FBO.
-      samples: this.analysisTargetProfile.samples,
-    });
-    this.analysisBlurA = new THREE.WebGLRenderTarget(1, 1, {
-      type: analysisType,
-      format: THREE.RGBAFormat,
-      depthBuffer: false,
-      stencilBuffer: false,
-      samples: 0,
-    });
-    this.analysisBlurB = new THREE.WebGLRenderTarget(1, 1, {
-      type: analysisType,
-      format: THREE.RGBAFormat,
-      depthBuffer: false,
-      stencilBuffer: false,
-      samples: 0,
-    });
-    for (const target of [this.analysisSceneTarget, this.analysisBlurA, this.analysisBlurB]) {
-      target.texture.colorSpace = THREE.LinearSRGBColorSpace;
-      target.texture.minFilter = THREE.LinearFilter;
-      target.texture.magFilter = THREE.LinearFilter;
-      target.texture.wrapS = THREE.ClampToEdgeWrapping;
-      target.texture.wrapT = THREE.ClampToEdgeWrapping;
-      target.texture.generateMipmaps = false;
-    }
-    this.analysisSceneTarget.texture.name = 'AnalysisScene';
-    this.analysisBlurA.texture.name = 'AnalysisBlurH';
-    this.analysisBlurB.texture.name = 'AnalysisBlurV';
-    for (let level = 0; level < ANALYSIS_DOWNSAMPLE_LEVELS; level += 1) {
-      const target = new THREE.WebGLRenderTarget(1, 1, {
-        type: analysisType,
-        format: THREE.RGBAFormat,
-        depthBuffer: false,
-        stencilBuffer: false,
-        samples: 0,
-      });
-      target.texture.colorSpace = THREE.LinearSRGBColorSpace;
-      target.texture.minFilter = THREE.LinearFilter;
-      target.texture.magFilter = THREE.LinearFilter;
-      target.texture.wrapS = THREE.ClampToEdgeWrapping;
-      target.texture.wrapT = THREE.ClampToEdgeWrapping;
-      target.texture.generateMipmaps = false;
-      target.texture.name = `AnalysisDown${level + 1}`;
-      this.analysisDownTargets.push(target);
-    }
+    const analysisTargets = this.createAnalysisTargets(this.analysisTargetProfile);
+    this.analysisSceneTarget = analysisTargets.sceneTarget;
+    this.analysisBlurA = analysisTargets.blurA;
+    this.analysisBlurB = analysisTargets.blurB;
+    this.analysisDownTargets.push(...analysisTargets.downTargets);
     this.analysisDownsampleMaterial = new THREE.ShaderMaterial({
       name: 'AnalysisDownsample',
       uniforms: {
@@ -681,15 +670,8 @@ export class StudioScene {
     this.analysisPostScene.name = 'AnalysisPostScene';
 
     // Физически корректные отражения: светлая студийная среда префильтруется
-    // PMREM один раз при создании сцены. Это не меняет фон холста (alpha), но
-    // добавляет гипсу и цветным PBR-материалам мягкие рефлексы и объём.
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    const environmentScene = new RoomEnvironment();
-    this.environmentTarget = pmrem.fromScene(environmentScene, LOOK.environmentSigma);
-    this.scene.environment = this.environmentTarget.texture;
-    this.scene.environmentIntensity = LOOK.environmentIntensity;
-    environmentScene.dispose();
-    pmrem.dispose();
+    // PMREM один раз при создании сцены (и пересоздаётся после webglcontextrestored).
+    this.environmentTarget = this.createEnvironmentTarget();
 
     this.camera = new THREE.PerspectiveCamera(28, 1, 0.5, 220);
 
@@ -803,6 +785,7 @@ export class StudioScene {
     this.resizeObserver.observe(canvas);
     window.addEventListener('resize', this.handleResize);
     canvas.addEventListener('webglcontextlost', this.handleContextLost);
+    canvas.addEventListener('webglcontextrestored', this.handleContextRestored);
 
     this.resize();
     this.applyLightAndPose();
@@ -816,6 +799,115 @@ export class StudioScene {
         this.ensureSubject(this.state.subject);
       }
     });
+  }
+
+  /** Выставляет параметры рендерера и карт теней (при старте и после webglcontextrestored). */
+  private configureRendererState(): void {
+    this.renderer.setClearColor(0x000000, 0);
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.NeutralToneMapping;
+    this.renderer.toneMappingExposure = LOOK.exposure;
+    this.renderer.shadowMap.enabled = true;
+    // Перерисовываем карты теней только при изменении модели, позы, ламп или
+    // отбрасывающего тень окружения (а не при зуме, панорамировании, анализе и пипетке).
+    this.renderer.shadowMap.autoUpdate = false;
+    this.renderer.shadowMap.needsUpdate = false;
+    // Классическая карта сравнения глубин с мягким фильтром PCF: без обрывов
+    // VSM и без предупреждений о PCFSoftShadowMap в three r187.
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+  }
+
+  /** Префильтрует RoomEnvironment в PMREM-карту окружения (при старте и после восстановления контекста). */
+  private createEnvironmentTarget(): THREE.WebGLRenderTarget {
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    const environmentScene = new RoomEnvironment();
+    try {
+      const target = pmrem.fromScene(environmentScene, LOOK.environmentSigma);
+      this.scene.environment = target.texture;
+      this.scene.environmentIntensity = LOOK.environmentIntensity;
+      return target;
+    } finally {
+      environmentScene.dispose();
+      pmrem.dispose();
+    }
+  }
+
+  /** Создаёт все 9 рендер-мишеней цепочки «Анализа» (1×1 до реального включения анализа). */
+  private createAnalysisTargets(profile: AnalysisTargetProfile): {
+    sceneTarget: THREE.WebGLRenderTarget;
+    blurA: THREE.WebGLRenderTarget;
+    blurB: THREE.WebGLRenderTarget;
+    downTargets: THREE.WebGLRenderTarget[];
+  } {
+    const analysisType = profile.halfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType;
+    // Режим «Анализ»: сцена идёт в линейную мишень (half-float или 8-битный
+    // fallback), затем blur- и финальный проходы. Полноэкранный проход не
+    // использует tone mapping three (его формулы перенесены в ANALYSIS_FINAL_FRAGMENT).
+    const sceneTarget = new THREE.WebGLRenderTarget(1, 1, {
+      type: analysisType,
+      format: THREE.RGBAFormat,
+      depthBuffer: true,
+      stencilBuffer: false,
+      // MSAA только при подтверждённой поддержке RGBA16F и полноте MSAA FBO.
+      samples: profile.samples,
+    });
+    const blurA = new THREE.WebGLRenderTarget(1, 1, {
+      type: analysisType,
+      format: THREE.RGBAFormat,
+      depthBuffer: false,
+      stencilBuffer: false,
+      samples: 0,
+    });
+    const blurB = new THREE.WebGLRenderTarget(1, 1, {
+      type: analysisType,
+      format: THREE.RGBAFormat,
+      depthBuffer: false,
+      stencilBuffer: false,
+      samples: 0,
+    });
+    for (const target of [sceneTarget, blurA, blurB]) {
+      target.texture.colorSpace = THREE.LinearSRGBColorSpace;
+      target.texture.minFilter = THREE.LinearFilter;
+      target.texture.magFilter = THREE.LinearFilter;
+      target.texture.wrapS = THREE.ClampToEdgeWrapping;
+      target.texture.wrapT = THREE.ClampToEdgeWrapping;
+      target.texture.generateMipmaps = false;
+    }
+    sceneTarget.texture.name = 'AnalysisScene';
+    blurA.texture.name = 'AnalysisBlurH';
+    blurB.texture.name = 'AnalysisBlurV';
+    const downTargets: THREE.WebGLRenderTarget[] = [];
+    for (let level = 0; level < ANALYSIS_DOWNSAMPLE_LEVELS; level += 1) {
+      const target = new THREE.WebGLRenderTarget(1, 1, {
+        type: analysisType,
+        format: THREE.RGBAFormat,
+        depthBuffer: false,
+        stencilBuffer: false,
+        samples: 0,
+      });
+      target.texture.colorSpace = THREE.LinearSRGBColorSpace;
+      target.texture.minFilter = THREE.LinearFilter;
+      target.texture.magFilter = THREE.LinearFilter;
+      target.texture.wrapS = THREE.ClampToEdgeWrapping;
+      target.texture.wrapT = THREE.ClampToEdgeWrapping;
+      target.texture.generateMipmaps = false;
+      target.texture.name = `AnalysisDown${level + 1}`;
+      downTargets.push(target);
+    }
+    return { sceneTarget, blurA, blurB, downTargets };
+  }
+
+  /** Освобождает все 9 рендер-мишеней цепочки «Анализа» и обнуляет их ссылки в uniform-ах. */
+  private disposeAnalysisTargets(): void {
+    this.analysisFinalMaterial.uniforms.uTexture.value = null;
+    this.analysisFinalMaterial.uniforms.uAlphaTexture.value = null;
+    this.analysisBlurMaterial.uniforms.uTexture.value = null;
+    this.analysisDownsampleMaterial.uniforms.uTexture.value = null;
+    this.analysisSceneTarget.dispose();
+    this.analysisBlurA.dispose();
+    this.analysisBlurB.dispose();
+    for (const target of this.analysisDownTargets) target.dispose();
+    this.analysisDownTargets.length = 0;
   }
 
   /** Прожектор с мягкой картой теней; включение и параметры задаёт applyLightAndPose. */
@@ -968,6 +1060,7 @@ export class StudioScene {
     if (info.kind === 'solid') {
       this.activateSubject(id, this.buildSolid(id));
       this.syncLoading();
+      this.callbacks.onSubjectReady?.(id);
       this.requestRender();
       return;
     }
@@ -1021,8 +1114,7 @@ export class StudioScene {
         return;
       }
       if (this.requestedSubject === id) {
-        this.syncLoading();
-        this.callbacks.onError('model');
+        this.handleSubjectLoadFailure(id);
       }
       return;
     }
@@ -1043,8 +1135,7 @@ export class StudioScene {
         if (!this.disposed) this.syncLoading();
         return;
       }
-      this.syncLoading();
-      this.callbacks.onError('model');
+      this.handleSubjectLoadFailure(id);
     };
 
     try {
@@ -1074,8 +1165,7 @@ export class StudioScene {
             entry = this.prepareScanned(id, gltf);
           } catch {
             this.disposeImported(gltf);
-            this.syncLoading();
-            this.callbacks.onError('model');
+            this.handleSubjectLoadFailure(id);
             return;
           }
           this.activateSubject(id, entry);
@@ -1085,6 +1175,7 @@ export class StudioScene {
           this.applyEnvironment();
           this.updateCamera();
           this.syncLoading();
+          this.callbacks.onSubjectReady?.(id);
           this.requestRender();
         },
         onParseError,
@@ -1092,6 +1183,33 @@ export class StudioScene {
     } catch {
       onParseError();
     }
+  }
+
+  /**
+   * Обрабатывает ошибку загрузки/парсинга модели `failedId` (#9).
+   * - При уже работающей сцене (`activeSubject !== null`): откатывает
+   *   `requestedSubject` к `activeSubject`, снимает `loading` и вызывает
+   *   нефатальный `onSubjectLoadError(failedId, fallbackId)`.
+   * - При стартовом сбое (`activeSubject === null`): снимает `loading` и
+   *   вызывает фатальный `onError('model')`.
+   */
+  private handleSubjectLoadFailure(failedId: SubjectId): void {
+    if (this.disposed || this.requestedSubject !== failedId) {
+      if (!this.disposed) this.syncLoading();
+      return;
+    }
+    if (this.activeSubject !== null && this.activeEntry !== null) {
+      const fallbackId = this.activeSubject;
+      this.requestedSubject = fallbackId;
+      if (this.state.subject === failedId) {
+        this.state = withSubject(this.state, fallbackId);
+      }
+      this.syncLoading();
+      this.callbacks.onSubjectLoadError?.(failedId, fallbackId);
+      return;
+    }
+    this.syncLoading();
+    this.callbacks.onError('model');
   }
 
   /** Сообщает main.ts, ждёт ли выбранная модель загрузки; без лишних вызовов. */
@@ -1618,12 +1736,12 @@ export class StudioScene {
     this.resize();
   };
 
-  private resize(): void {
-    if (this.disposed) return;
+  private resize(force = false): void {
+    if (this.disposed || this.contextLost) return;
     const cssWidth = Math.max(1, Math.round(this.canvas.clientWidth || window.innerWidth || 1));
     const cssHeight = Math.max(1, Math.round(this.canvas.clientHeight || window.innerHeight || 1));
     const dpr = Math.min(Math.max(window.devicePixelRatio || 1, 1), this.quality.pixelRatioCap);
-    if (cssWidth === this.width && cssHeight === this.height && dpr === this.pixelRatio) return;
+    if (!force && cssWidth === this.width && cssHeight === this.height && dpr === this.pixelRatio) return;
 
     this.width = cssWidth;
     this.height = cssHeight;
@@ -1631,11 +1749,11 @@ export class StudioScene {
     this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(cssWidth, cssHeight, false);
     this.updateCamera();
-    this.requestRender();
+    if (!force) this.requestRender();
   }
 
   private requestRender(): void {
-    if (this.disposed || this.rafId !== null) return;
+    if (this.disposed || this.contextLost || this.rafId !== null) return;
     this.rafId = requestAnimationFrame(() => {
       this.rafId = null;
       if (!this.renderNow()) return;
@@ -1940,7 +2058,7 @@ export class StudioScene {
    * Возвращает false, пока ни одна модель ещё не готова или сцена закрыта.
    */
   renderNow(): boolean {
-    if (this.disposed || !this.activeSubject) return false;
+    if (this.disposed || this.contextLost || !this.activeSubject) return false;
     this.renderSceneToCanvas(this.camera);
     return true;
   }
@@ -1957,7 +2075,7 @@ export class StudioScene {
    * цвет (то, что художник видит на экране).
    */
   sampleScreenColor(cssX: number, cssY: number): RgbColor | null {
-    if (this.disposed || !this.activeSubject) return null;
+    if (this.disposed || this.contextLost || !this.activeSubject) return null;
     if (!Number.isFinite(cssX) || !Number.isFinite(cssY)) return null;
     const cssWidth = this.width;
     const cssHeight = this.height;
@@ -2010,6 +2128,9 @@ export class StudioScene {
     crop: Rect,
     tone: PhotoTone = 'auto',
   ): HTMLCanvasElement {
+    if (this.contextLost) {
+      throw new Error('Контекст WebGL временно недоступен');
+    }
     // Пока грузится другая выбранная модель, activeSubject — ещё прежняя: снимок
     // по ней молча экспортировал бы не то, что выбрал художник. Ждём готовности.
     if (
@@ -2105,17 +2226,112 @@ export class StudioScene {
     return this.renderer.domElement;
   }
 
+  /** Помечает материал и все его текстуры для повторной загрузки на GPU после context restore. */
+  private invalidateMaterialAndTextures(material: THREE.Material): void {
+    material.needsUpdate = true;
+    for (const value of Object.values(material)) {
+      if (value && (value as THREE.Texture).isTexture === true) {
+        (value as THREE.Texture).needsUpdate = true;
+      }
+    }
+  }
+
   private readonly handleContextLost = (event: Event): void => {
-    // Без preventDefault браузер не попытается восстановить контекст; в любом
-    // случае показываем сообщение, чтобы пользователь не смотрел в пустой экран.
+    // Без preventDefault браузер не попытается восстановить контекст (#12).
     event.preventDefault();
+    if (this.disposed) return;
+    const wasLost = this.contextLost;
+    this.contextLost = true;
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
     this.lastShadowSignature = null;
-    if (!this.disposed) this.callbacks.onError('webgl');
+    if (!wasLost) this.callbacks.onContextLost?.();
+  };
+
+  /**
+   * Полностью восстанавливает GPU-ресурсы сцены после `webglcontextrestored` (#12):
+   * переинициализирует LTC-текстуры RectAreaLight, PMREM/RoomEnvironment,
+   * 9 мишеней «Анализа» (с повторной проверкой RGBA16F MSAA), карты теней,
+   * процедурные карты окружения, материалы/текстуры активной модели и рисует
+   * свежий кадр с сохранённым состоянием сцены.
+   */
+  private readonly handleContextRestored = (): void => {
+    if (this.disposed) return;
+    try {
+      const gl = this.renderer.getContext() as WebGL2RenderingContext | null;
+      if (!gl || (typeof gl.isContextLost === 'function' && gl.isContextLost())) {
+        throw new Error('WebGL-контекст остался потерянным после восстановления');
+      }
+      this.contextLost = false;
+      RectAreaLightUniformsLib.init();
+      this.configureRendererState();
+
+      this.scene.environment = null;
+      this.environmentTarget.dispose();
+      this.environmentTarget = this.createEnvironmentTarget();
+
+      this.disposeAnalysisTargets();
+      this.analysisTargetProfile = probeAnalysisTargetProfile(gl, this.quality);
+      const analysisTargets = this.createAnalysisTargets(this.analysisTargetProfile);
+      this.analysisSceneTarget = analysisTargets.sceneTarget;
+      this.analysisBlurA = analysisTargets.blurA;
+      this.analysisBlurB = analysisTargets.blurB;
+      this.analysisDownTargets.push(...analysisTargets.downTargets);
+
+      for (const spot of this.shadowSpots) {
+        this.disposeShadowMap(spot);
+      }
+      this.lastShadowSignature = null;
+
+      this.envMaterials.invalidateGpuTextures();
+      if (this.activeEntry) {
+        const seenMaterials = new Set<THREE.Material>();
+        this.activeEntry.group.traverse((object) => {
+          const mesh = object as THREE.Mesh;
+          if (mesh.isMesh !== true) return;
+          const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+          for (const material of materials) {
+            if (!material || seenMaterials.has(material)) continue;
+            seenMaterials.add(material);
+            this.invalidateMaterialAndTextures(material);
+          }
+        });
+      }
+      this.plaster.needsUpdate = true;
+      this.silhouetteMaterial.needsUpdate = true;
+      this.analysisDownsampleMaterial.needsUpdate = true;
+      this.analysisBlurMaterial.needsUpdate = true;
+      this.analysisFinalMaterial.needsUpdate = true;
+      for (const mesh of Object.values(this.lampMarkerMeshes)) {
+        mesh.material.needsUpdate = true;
+      }
+
+      this.resize(true);
+      this.applyLightAndPose();
+      this.applyEnvironment();
+      this.updateCamera();
+      if (this.activeSubject) {
+        this.renderNow();
+        if (!this.announcedReady) {
+          this.announcedReady = true;
+          this.callbacks.onReady();
+        }
+      } else {
+        this.requestRender();
+      }
+      this.callbacks.onContextRestored?.();
+    } catch {
+      this.contextLost = true;
+      this.callbacks.onError('webgl');
+    }
   };
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.contextLost = false;
     this.abortPendingLoads();
     this.requestedSubject = null;
     if (this.rafId !== null) cancelAnimationFrame(this.rafId);
@@ -2123,6 +2339,7 @@ export class StudioScene {
     this.resizeObserver.disconnect();
     window.removeEventListener('resize', this.handleResize);
     this.canvas.removeEventListener('webglcontextlost', this.handleContextLost);
+    this.canvas.removeEventListener('webglcontextrestored', this.handleContextRestored);
     this.disposeShadowMap(this.spot);
     this.disposeShadowMap(this.secondSpot);
     this.disposeShadowMap(this.thirdSpot);
@@ -2150,11 +2367,7 @@ export class StudioScene {
     this.plaster.dispose();
     this.scene.environment = null;
     this.environmentTarget.dispose();
-    this.analysisSceneTarget.dispose();
-    this.analysisBlurA.dispose();
-    this.analysisBlurB.dispose();
-    for (const target of this.analysisDownTargets) target.dispose();
-    this.analysisDownTargets.length = 0;
+    this.disposeAnalysisTargets();
     this.analysisPostGeometry.dispose();
     this.analysisDownsampleMaterial.dispose();
     this.analysisBlurMaterial.dispose();

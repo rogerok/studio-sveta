@@ -785,6 +785,23 @@ export class EnvironmentMaterialLibrary {
     return this.slots.size;
   }
 
+  /**
+   * Помечает все кэшированные процедурные текстуры (включая простаивающие в LRU)
+   * и активные материалы слотов для повторной загрузки на GPU после
+   * `webglcontextrestored` (#12). Пиксельные буферы `DataTexture` остаются в
+   * JS-памяти, поэтому процедурные поля заново не пересчитываются.
+   */
+  invalidateGpuTextures(): void {
+    for (const entry of this.textureCache.values()) {
+      entry.set.detail.needsUpdate = true;
+      entry.set.normal.needsUpdate = true;
+      entry.set.roughness.needsUpdate = true;
+    }
+    for (const slot of this.slots.values()) {
+      slot.material.needsUpdate = true;
+    }
+  }
+
   /** Полностью освобождает материалы и все закэшированные карты (dispose сцены). */
   dispose(): void {
     for (const slot of [...this.slots.keys()]) this.releaseSlot(slot);
