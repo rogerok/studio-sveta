@@ -382,6 +382,16 @@ export function disposeMaterialWithTextures(
   material.dispose();
 }
 
+/** Проверяет, вызвано ли исключение штатной отменой `fetch` через `AbortController`. */
+function isAbortError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'name' in error &&
+    (error as { name?: unknown }).name === 'AbortError'
+  );
+}
+
 export interface StudioSceneCallbacks {
   /** Первый кадр с загруженной моделью действительно отрисован. */
   onReady(): void;
@@ -503,7 +513,7 @@ export class StudioScene {
    * невидимые) незачем. При смене модели прежняя запись сразу освобождается
    * (`dispose`), а при повторном выборе GLB читается и готовится заново.
    */
-  private readonly pendingLoads = new Set<SubjectId>();
+  private readonly pendingLoads = new Map<SubjectId, AbortController>();
   private activeSubject: SubjectId | null = null;
   private activeEntry: CachedSubject | null = null;
   private requestedSubject: SubjectId | null = null;
@@ -802,8 +812,16 @@ export class StudioScene {
 
     this.resize();
     this.applyLightAndPose();
-    this.ensureSubject(this.state.subject);
     this.applyEnvironment();
+    // Не стартуем синхронный fetch базовой модели до первого apply(): main.ts сразу
+    // вызывает scene.apply(state), и при сохранённой другой модели ранний fetch
+    // «Обрубовки» пришлось бы тут же обрывать. Если apply() не вызвали, грузим
+    // модель по умолчанию в ближайшей микрозадаче.
+    queueMicrotask(() => {
+      if (!this.disposed && this.requestedSubject === null) {
+        this.ensureSubject(this.state.subject);
+      }
+    });
   }
 
   /** Прожектор с мягкой картой теней; включение и параметры задаёт applyLightAndPose. */
@@ -920,19 +938,34 @@ export class StudioScene {
   }
 
   /**
+   * Отменяет все незавершённые загрузки GLB, кроме `keepId` (если указан).
+   * Запись синхронно удаляется из `pendingLoads` до `controller.abort()`, чтобы
+   * повторный выбор той же модели сразу запускал свежий `fetch`.
+   */
+  private abortPendingLoads(keepId: SubjectId | null = null): void {
+    if (this.pendingLoads.size === 0) return;
+    for (const [pendingId, controller] of [...this.pendingLoads.entries()]) {
+      if (pendingId === keepId) continue;
+      this.pendingLoads.delete(pendingId);
+      controller.abort();
+    }
+  }
+
+  /**
    * Выбирает модель для показа. Уже загруженная или построенная модель
-   * включается сразу; скан при first use читается с диска асинхронно, а до его
-   * готовности остаётся прежняя модель. В памяти хранится только активная
-   * модель: при переключении прежняя геометрия освобождается, поэтому
-   * повторный выбор уже показанной головы снова читает её GLB (браузерный
-   * HTTP-кэш при этом может отдать байты без сети). Пока идёт загрузка,
-   * прежняя модель остаётся на экране и освобождается только в момент, когда
-   * новая действительно готова. Повторный вызов с той же моделью ничего не
-   * перезапускает.
+   * включается сразу; скан при first use читается с диска через `fetch(..., { signal })`
+   * и парсится через `loader.parse`, а до его готовности остаётся прежняя модель.
+   * В памяти хранится только активная модель: при переключении прежняя геометрия
+   * освобождается, поэтому повторный выбор уже показанной головы снова читает её
+   * GLB (браузерный HTTP-кэш при этом может отдать байты без сети). При переключении
+   * на другую модель (новый GLB, примитив или уже активную) прежняя незавершённая
+   * загрузка немедленно отменяется через `AbortController` (#8). Повторный вызов с
+   * той же моделью ничего не прерывает и не перезапускает.
    */
   private ensureSubject(id: SubjectId): void {
     if (this.disposed) return;
     this.requestedSubject = id;
+    this.abortPendingLoads(id);
     if (this.activeSubject === id && this.activeEntry) {
       this.syncLoading();
       return;
@@ -948,57 +981,131 @@ export class StudioScene {
       this.syncLoading();
       return;
     }
-    this.pendingLoads.add(id);
+    const controller = new AbortController();
+    this.pendingLoads.set(id, controller);
     this.syncLoading();
     const url = `${import.meta.env.BASE_URL}${info.file}`;
-    this.loader.load(
-      url,
-      (gltf) => {
+    void this.loadSubjectGlb(id, url, controller);
+  }
+
+  /**
+   * Скачивает GLB с поддержкой отмены через `AbortController` и передаёт буфер
+   * в `GLTFLoader.parse` (с сохранённым `MeshoptDecoder` и базовым путём URL).
+   * Отменённый или устаревший ответ никогда не попадает в `loader.parse` и не
+   * вызывает `callbacks.onError('model')`.
+   */
+  private async loadSubjectGlb(
+    id: SubjectId,
+    url: string,
+    controller: AbortController,
+  ): Promise<void> {
+    const clearPending = (): void => {
+      if (this.pendingLoads.get(id) === controller) {
         this.pendingLoads.delete(id);
-        if (this.disposed) {
-          this.disposeImported(gltf);
-          return;
-        }
-        // Пока грузилась эта голова, художник мог выбрать другую: готовый,
-        // но уже ненужный GLB сразу освобождаем и в кэш не кладём.
-        if (this.requestedSubject !== id) {
-          this.disposeImported(gltf);
-          this.syncLoading();
-          return;
-        }
-        let entry: CachedSubject;
-        try {
-          entry = this.prepareScanned(id, gltf);
-        } catch {
-          this.disposeImported(gltf);
-          this.syncLoading();
-          this.callbacks.onError('model');
-          return;
-        }
-        this.activateSubject(id, entry);
-        // Модель наконец готова: сажаем её на выбранную поверхность (seatY,
-        // подъём при наклоне, геометрия постамента/фартука) и обновляем свет.
-        this.applyLightAndPose();
-        this.applyEnvironment();
-        this.updateCamera();
+      }
+    };
+    const isStale = (): boolean =>
+      this.disposed || controller.signal.aborted || this.requestedSubject !== id;
+
+    let buffer: ArrayBuffer;
+    try {
+      const response = await fetch(url, { signal: controller.signal });
+      if (isStale()) {
+        clearPending();
+        void response.body?.cancel?.().catch(() => {});
+        if (!this.disposed) this.syncLoading();
+        return;
+      }
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status} при загрузке модели ${url}`);
+      }
+      buffer = await response.arrayBuffer();
+    } catch (error) {
+      clearPending();
+      if (this.disposed || controller.signal.aborted || isAbortError(error)) {
+        if (!this.disposed) this.syncLoading();
+        return;
+      }
+      if (this.requestedSubject === id) {
         this.syncLoading();
-        this.requestRender();
-      },
-      undefined,
-      () => {
-        this.pendingLoads.delete(id);
-        if (this.disposed) return;
-        if (this.requestedSubject === id) {
+        this.callbacks.onError('model');
+      }
+      return;
+    }
+
+    if (isStale()) {
+      clearPending();
+      if (!this.disposed) this.syncLoading();
+      return;
+    }
+
+    const resourcePath = THREE.LoaderUtils.extractUrlBase(url);
+    let parseSettled = false;
+    const onParseError = (): void => {
+      if (parseSettled) return;
+      parseSettled = true;
+      clearPending();
+      if (isStale()) {
+        if (!this.disposed) this.syncLoading();
+        return;
+      }
+      this.syncLoading();
+      this.callbacks.onError('model');
+    };
+
+    try {
+      this.loader.parse(
+        buffer,
+        resourcePath,
+        (gltf) => {
+          if (parseSettled) {
+            this.disposeImported(gltf);
+            return;
+          }
+          parseSettled = true;
+          clearPending();
+          if (this.disposed) {
+            this.disposeImported(gltf);
+            return;
+          }
+          // Пока парсилась эта голова, художник мог выбрать другую (или отменить
+          // загрузку): готовый, но уже ненужный GLB сразу освобождаем и в кэш не кладём.
+          if (controller.signal.aborted || this.requestedSubject !== id) {
+            this.disposeImported(gltf);
+            this.syncLoading();
+            return;
+          }
+          let entry: CachedSubject;
+          try {
+            entry = this.prepareScanned(id, gltf);
+          } catch {
+            this.disposeImported(gltf);
+            this.syncLoading();
+            this.callbacks.onError('model');
+            return;
+          }
+          this.activateSubject(id, entry);
+          // Модель наконец готова: сажаем её на выбранную поверхность (seatY,
+          // подъём при наклоне, геометрия постамента/фартука) и обновляем свет.
+          this.applyLightAndPose();
+          this.applyEnvironment();
+          this.updateCamera();
           this.syncLoading();
-          this.callbacks.onError('model');
-        }
-      },
-    );
+          this.requestRender();
+        },
+        onParseError,
+      );
+    } catch {
+      onParseError();
+    }
   }
 
   /** Сообщает main.ts, ждёт ли выбранная модель загрузки; без лишних вызовов. */
   private syncLoading(): void {
-    const busy = this.requestedSubject !== null && this.activeSubject !== this.requestedSubject;
+    const busy =
+      this.requestedSubject !== null &&
+      this.activeSubject !== this.requestedSubject &&
+      this.pendingLoads.has(this.requestedSubject);
     if (busy === this.loading) return;
     this.loading = busy;
     this.callbacks.onLoadingChange?.(busy);
@@ -2015,6 +2122,8 @@ export class StudioScene {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.abortPendingLoads();
+    this.requestedSubject = null;
     if (this.rafId !== null) cancelAnimationFrame(this.rafId);
     this.rafId = null;
     this.resizeObserver.disconnect();

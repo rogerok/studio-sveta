@@ -39,7 +39,16 @@ const mockHarness = vi.hoisted(() => ({
 
 vi.mock('three/examples/jsm/loaders/GLTFLoader.js', () => ({
   GLTFLoader: class MockGLTFLoader {
-    load(url: string, onLoad: (gltf: { scene: ThreeNamespace.Group }) => void): void {
+    setMeshoptDecoder(): this {
+      return this;
+    }
+
+    parse(
+      data: ArrayBuffer,
+      _path: string,
+      onLoad: (gltf: { scene: ThreeNamespace.Group }) => void,
+    ): void {
+      const url = new TextDecoder().decode(data);
       mockHarness.gltfHandler?.(url, onLoad);
     }
   },
@@ -286,6 +295,18 @@ function setupBrowserGlobals(options: { width?: number; height?: number; dpr?: n
     return rafCallbacks.length;
   });
   vi.stubGlobal('cancelAnimationFrame', vi.fn());
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      const bytes = new TextEncoder().encode(url);
+      return {
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+      };
+    }),
+  );
 
   return {
     canvas: createFakeCanvas(width, height),
@@ -695,7 +716,7 @@ describe('жизненный цикл GPU и JS-памяти StudioScene (#10, #
     expect(mat2Dispose).toHaveBeenCalledTimes(1);
   });
 
-  it('#10 + #11.5: переключение GLB-модели apple с оригинальными текстурами ImageBitmap в «Анализе» закрывает битмапы и чистит suppressedDithering', () => {
+  it('#10 + #11.5: переключение GLB-модели apple с оригинальными текстурами ImageBitmap в «Анализе» закрывает битмапы и чистит suppressedDithering', async () => {
     const appleBitmap = { width: 1024, height: 1024, close: vi.fn() };
     const ormBitmap = { width: 1024, height: 1024, close: vi.fn() };
     const colorTex = new THREE.Texture(appleBitmap as unknown as TexImageSource);
@@ -716,8 +737,15 @@ describe('жизненный цикл GPU и JS-памяти StudioScene (#10, #
     const matDispose = vi.spyOn(appleMat, 'dispose');
     const geomDispose = vi.spyOn(appleGeom, 'dispose');
 
+    let appleLoaded!: () => void;
+    const appleReady = new Promise<void>((resolve) => {
+      appleLoaded = resolve;
+    });
     mockHarness.gltfHandler = (url, onLoad) => {
-      if (url.includes('apple')) onLoad({ scene: appleRoot });
+      if (url.includes('apple')) {
+        onLoad({ scene: appleRoot });
+        appleLoaded();
+      }
     };
 
     const { scene, internals, baseState } = createSolidScene();
@@ -727,6 +755,7 @@ describe('жизненный цикл GPU и JS-памяти StudioScene (#10, #
       subject: 'apple',
       analysis: { ...DEFAULT_ANALYSIS, mode: 'bw' },
     });
+    await appleReady;
     scene.renderNow();
 
     expect(internals.suppressedDithering.has(appleMat)).toBe(true);
