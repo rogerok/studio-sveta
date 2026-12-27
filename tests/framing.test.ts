@@ -214,26 +214,29 @@ describe('раскладка', () => {
     }
   });
 
-  it('регрессия: окна 4:3 в альбоме остаются прежней нижней раскладкой', () => {
-    for (const [width, height] of [
-      [640, 480],
-      [700, 500],
-    ]) {
-      expect(layoutInfo(width, height)).toEqual({
-        mode: 'bottom',
-        narrow: false,
-        phone: false,
-        reserveRight: 0,
-        reserveBottom: 328,
-      });
-    }
-    // 480×360 — ещё не телефон в альбоме (соотношение сторон 1.33 < 1.6).
+  it('регрессия: окна 4:3 в альбоме остаются нижней раскладкой (не телефон) с высотой панели по высоте окна', () => {
+    expect(layoutInfo(640, 480)).toEqual({
+      mode: 'bottom',
+      narrow: false,
+      phone: false,
+      reserveRight: 0,
+      reserveBottom: 204,
+    });
+    expect(layoutInfo(700, 500)).toEqual({
+      mode: 'bottom',
+      narrow: false,
+      phone: false,
+      reserveRight: 0,
+      reserveBottom: 212,
+    });
+    // 480×360 — ещё не телефон в альбоме (соотношение сторон 1.33 < 1.6),
+    // но резерв панели учитывает высоту окна и не превышает её.
     expect(layoutInfo(480, 360)).toEqual({
       mode: 'bottom',
       narrow: true,
       phone: false,
       reserveRight: 0,
-      reserveBottom: 412,
+      reserveBottom: 159,
     });
   });
 
