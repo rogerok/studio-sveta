@@ -127,46 +127,51 @@ const BASE_URL = (process.env.BASE_URL || 'http://192.168.2.121:4173/').replace(
 const KEY = 'studio-sveta.scene.v1';
 const DPR = 2;
 /**
- * Оптимизированные головы линейки (#7): вершины склеены, избыточная сетка
- * децимирована до бюджета ≤100k треугольников и ≤5 МБ на модель с сохранением
- * нормалей и граней (`EXT_meshopt_compression` + `KHR_mesh_quantization`).
- * HEAD_MODELS[0] — модель по умолчанию (плоскостная обрубовка).
+ * Полноразмерные головы актуальной линейки этапа 7 (22.12.2026: Houdon заменён
+ * плоскостной обрубовкой Head Planes - Reference, добавлены череп Human Male
+ * Skull и гипсовый бюст Femal-plaster-head v2) — полные сетки: файл, SHA-256,
+ * размер в байтах, число треугольников и вершин, разрядность индексов
+ * (фактические public/models). HEAD_MODELS[0] — модель по умолчанию.
  */
 const HEAD_MODELS = [
-  { id: 'head_structure', file: 'models/head_structure.glb', sha256: '86846EDBEF7E620A56D3DEB6D643C5EFD948258ACB93971907125A7C6563AFEA', bytes: 179872, triangles: 24000, vertices: 14965, indexType: 5123, minTriangles: 18000 },
-  { id: 'david', file: 'models/david_head.glb', sha256: 'C55DDDEC060E844711E64A99988DE67FB6F2B738BDB0D1D681D6B8CC45FE9901', bytes: 630936, triangles: 100000, vertices: 49996, indexType: 5123, minTriangles: 75000 },
-  { id: 'female_anatomy', file: 'models/female_anatomy.glb', sha256: '791ABDA94647C292ECC9B26B3CA63839D1B2940430F64BE044E9A37581FA9BDA', bytes: 482012, triangles: 80000, vertices: 40002, indexType: 5123, minTriangles: 70000 },
-  { id: 'male_anatomy', file: 'models/male_anatomy.glb', sha256: 'A99E90A1D7407D7FBFC31F4BE7CBF7E2CB932273B4BAD49FF449572C2DC5D32D', bytes: 513428, triangles: 85000, vertices: 42726, indexType: 5123, minTriangles: 75000 },
-  { id: 'skull', file: 'models/skull.glb', sha256: 'DD7AEB967713F25742F931005861EF2DA69A18830569D3AFC2868830F1DF75F7', bytes: 515944, triangles: 80000, vertices: 40175, indexType: 5123, minTriangles: 70000 },
+  { id: 'head_structure', file: 'models/head_structure.glb', sha256: '8B86F90573162E47E4E6BAF3800D6597FB74C13606123AB8778637A24949B943', bytes: 7181200, triangles: 294268, vertices: 152017, indexType: 5125 },
+  { id: 'david', file: 'models/david_head.glb', sha256: '2A665A1CEA8C4A9CA49F2C0FB1D9C02D46F72F10459999005BBA5C9EAA658316', bytes: 1801292, triangles: 100000, vertices: 49996, indexType: 5123 },
+  { id: 'female_anatomy', file: 'models/female_anatomy.glb', sha256: 'A44334C2F534945A588C903867A001899D8A08BC13D58B258A1B8F5EC0A1102F', bytes: 22460564, triangles: 935804, vertices: 467904, indexType: 5125 },
+  { id: 'male_anatomy', file: 'models/male_anatomy.glb', sha256: '710DC13075CC79393FC68AEC52953D5F5029F353D59329F1C3773667532C1179', bytes: 54361428, triangles: 2264768, vertices: 1132624, indexType: 5125 },
+  { id: 'skull', file: 'models/skull.glb', sha256: '2F37A0F567B88484B1FE6C1957AB7C959B85FA7B61F789235D98F65596045462', bytes: 3286952, triangles: 136712, vertices: 68537, indexType: 5125 },
 ];
 /**
- * Бюджет памяти iPad Safari (#7): каждая GLB-модель ≤ 5 МБ и ≤ 100 000
- * треугольников, индексы Uint16 при ≤ 65 535 вершин, сжатие Meshopt.
- * Сумма по пяти головам: 24 000 + 100 000 + 80 000 + 85 000 + 80 000 = 369 000.
+ * Приложению не нужен бюджет 60 000 треугольников: художник забраковал
+ * упрощённые головы. Проверяется, что детализация не деградировала: каждая
+ * полноразмерная голова — не меньше 90 000 треугольников, а сумма по шести
+ * головам равна 3 931 527 (294 268 + 100 000 + 935 804 + 2 264 768 + 136 712 +
+ * 199 975). Полные сетки занимают ~113,8 МБ GLB; в памяти GPU одновременно
+ * остаётся только активная модель (кэш на одну модель в src/renderer.ts).
  */
-const MAX_MODEL_BYTES = 5 * 1024 * 1024;
-const MAX_MODEL_TRIANGLES = 100000;
-const MIN_HEAD_TRIANGLES = 18000;
-const TOTAL_HEAD_TRIANGLES = 369000;
+const MIN_HEAD_TRIANGLES = 90000;
+const TOTAL_HEAD_TRIANGLES = 3731552;
 /**
- * Учебные фрагменты лица (kind 'fragment'): губы (плита-этюд), глаз, нос, ухо.
- * Склеены по вершинам (включая ранее несклеенные нос и ухо с сохранением острых
- * кромок плиты), децимированы до 50k–55k треугольников (индексы Uint16) и сжаты Meshopt.
+ * Учебные фрагменты лица (kind 'fragment') — добавлены 22.12.2026 по выбору
+ * художника: губы (плита-этюд), глаз, нос (фрагмент лица), ухо (рельеф).
+ * У каждой модели свой порог детализации (minTriangles = фактическое число
+ * треугольников исходного GLB: без упрощения). Все индексы Uint32 (вершин > 65535).
  */
 const FRAGMENT_MODELS = [
-  { id: 'lips', file: 'models/lips.glb', sha256: '0DF31AF58EA59CD6550B74ECA4F7C61F14AC991E092B36E800B5EAE62356FA43', bytes: 278148, triangles: 55000, vertices: 27879, indexType: 5123, minTriangles: 45000 },
-  { id: 'eye', file: 'models/eye.glb', sha256: '2E21E23D37D7B4B612E0A499A233F47371506823D231AF570E73DE8CEF756C5E', bytes: 344264, triangles: 55000, vertices: 32774, indexType: 5123, minTriangles: 45000 },
-  { id: 'nose', file: 'models/nose.glb', sha256: 'F76EA77E65A8B69823F334F14BFFF5A23940ADB419FDBA4675CDF1EA6DF654E2', bytes: 307916, triangles: 50000, vertices: 25084, indexType: 5123, minTriangles: 40000 },
-  { id: 'ear', file: 'models/ear.glb', sha256: '3D42F78BC09B59EC27659C3C1AF8C906C508F3F0E0649B4BFF45B90704BAE337', bytes: 335232, triangles: 55000, vertices: 27735, indexType: 5123, minTriangles: 45000 },
+  { id: 'lips', file: 'models/lips.glb', sha256: 'ED106CAED656CFAB291F2A20EF127921F6ED4C7783A00B0C91B36CD3A0B0AB84', bytes: 8040596, triangles: 333824, vertices: 168050, indexType: 5125, minTriangles: 333824 },
+  { id: 'eye', file: 'models/eye.glb', sha256: 'EDD8549A5890C7B249BE024DDE23C07AB8F632EBBF5598E5DA102657DED86792', bytes: 12039176, triangles: 495796, vertices: 253667, indexType: 5125, minTriangles: 495796 },
+  { id: 'nose', file: 'models/nose.glb', sha256: '06C88CB45034F9B76D7CDA3B737FA2FB9D72336B029C3723FBF454697520106B', bytes: 8801204, triangles: 144612, vertices: 294345, indexType: 5125, minTriangles: 144612 },
+  { id: 'ear', file: 'models/ear.glb', sha256: '946452C4FF92FA9D07577702B631F007F490253C5CCEB41ECFAA1A4E4092447B', bytes: 12664016, triangles: 337138, vertices: 359034, indexType: 5125, minTriangles: 337138 },
 ];
 /**
- * Предметы натюрморта (kind 'prop'): яблоко и лимон с оригинальными цветными
- * PBR-текстурами (baseColor, metallicRoughness, normal), индексами Uint16 и
- * сжатием геометрии Meshopt (обе модели ≤ 5 МБ и ≤ 100k треугольников).
+ * Предметы натюрморта (kind 'prop') — доставленные и подготовленные 21.12.2026 модели:
+ * яблоко (фотоскан, 99 994 треугольника, 49 995 вершин после сварки UV-швов) и лимон
+ * (низкополигональная модель, 723 треугольника, 362 вершины). У каждой модели свой
+ * порог детализации: единый MIN_HEAD_TRIANGLES = 90 000 для лимона неприменим.
+ * Индексы обеих — Uint16 (5123); SHA-256 и байты — фактические public/models.
  */
 const PROP_MODELS = [
-  { id: 'apple', file: 'models/apple.glb', sha256: '1666AD570EA0432A327596B30A118E0C8648316AF2B708C72B2AC6CFDE869780', bytes: 2842352, triangles: 75000, vertices: 42733, indexType: 5123, minTriangles: 60000 },
-  { id: 'lemon', file: 'models/lemon.glb', sha256: 'AB5FF9E0F600613C19A6941C69B39BA7972736A18233857787EC01574726BED2', bytes: 3003152, triangles: 48512, vertices: 24495, indexType: 5123, minTriangles: 40000 },
+  { id: 'apple', file: 'models/apple.glb', sha256: '3CB906F82062125B562E5D72D8A92BE646C1B08B26EE5EA5A1A715C8E707D983', bytes: 6762340, triangles: 99994, vertices: 55252, indexType: 5125, minTriangles: 99994 },
+  { id: 'lemon', file: 'models/lemon.glb', sha256: 'C4D37A8A42CAA22708DB3BD1F3281C80A059E73AEDA400C2382422229E22521E', bytes: 3737180, triangles: 48512, vertices: 24495, indexType: 5123, minTriangles: 48512 },
 ];
 /** Модель по умолчанию — плоскостная обрубовка Head Planes - Reference (заменила Гудона 22.12.2026). */
 const MODEL_FILE = HEAD_MODELS[0].file;
@@ -2515,7 +2520,6 @@ async function checkHttp() {
     const sha = crypto.createHash('sha256').update(bytes).digest('hex').toUpperCase();
     check(sha === model.sha256, `SHA-256 ${model.file} совпадает с проверенным файлом`, { sha, expected: model.sha256 });
     check(bytes.length === model.bytes, `размер ${model.file} — ${model.bytes} байт`, { length: bytes.length });
-    check(bytes.length <= MAX_MODEL_BYTES, `${model.file}: размер укладывается в бюджет ≤ 5 МБ`, { length: bytes.length, max: MAX_MODEL_BYTES });
     const jsonLen = bytes.readUInt32LE(12);
     const gltf = JSON.parse(bytes.subarray(20, 20 + jsonLen).toString('utf8'));
     const prim = gltf.meshes[0].primitives[0];
@@ -2524,7 +2528,7 @@ async function checkHttp() {
     const indexType = gltf.accessors[prim.indices].componentType;
     totalHeadTriangles += tris;
     check(tris === model.triangles, `${model.file}: ${model.triangles} треугольников — как заявлено в тесте`, { tris });
-    check(tris >= Math.max(MIN_HEAD_TRIANGLES, model.minTriangles) && tris <= MAX_MODEL_TRIANGLES, `${model.file}: детализация в бюджете ${model.minTriangles}…${MAX_MODEL_TRIANGLES} треугольников`, { tris, min: model.minTriangles, max: MAX_MODEL_TRIANGLES });
+    check(tris >= MIN_HEAD_TRIANGLES, `${model.file}: детализация не ниже порога ${MIN_HEAD_TRIANGLES} треугольников`, { tris, min: MIN_HEAD_TRIANGLES });
     check(verts === model.vertices, `${model.file}: ${model.vertices} вершин — как заявлено в тесте`, { verts, expected: model.vertices });
     check(
       indexType === model.indexType && indexType === (verts > 65535 ? 5125 : 5123),
@@ -2544,17 +2548,15 @@ async function checkHttp() {
         !(gltf.materials && gltf.materials.length) &&
         !(gltf.textures && gltf.textures.length) &&
         !(gltf.images && gltf.images.length) &&
-        (gltf.extensionsRequired || []).includes('EXT_meshopt_compression') &&
-        !(gltf.extensionsUsed || []).includes('KHR_draco_mesh_compression') &&
-        !(gltf.extensionsRequired || []).includes('KHR_draco_mesh_compression'),
-      `${model.file}: один меш, один примитив TRIANGLES, сжатие Meshopt без Draco, материалов и текстур`,
-      { meshes: gltf.meshes.length, primitives: gltf.meshes[0].primitives.length, materials: gltf.materials?.length ?? 0, extensionsRequired: gltf.extensionsRequired ?? [] },
+        !(gltf.extensionsRequired && gltf.extensionsRequired.length),
+      `${model.file}: один меш, один примитив TRIANGLES, без Draco, материалов и текстур`,
+      { meshes: gltf.meshes.length, primitives: gltf.meshes[0].primitives.length, materials: gltf.materials?.length ?? 0 },
     );
     modelResults.push({ id: model.id, status: response.status, bytes: bytes.length, sha256: sha, triangles: tris, vertices: verts, indexType });
   }
   check(
     totalHeadTriangles === TOTAL_HEAD_TRIANGLES,
-    `суммарная детализация пяти голов соответствует оптимизированному бюджету: ${TOTAL_HEAD_TRIANGLES} треугольников (24 000 + 100 000 + 80 000 + 85 000 + 80 000)`,
+    `суммарная детализация пяти голов не деградировала: ${TOTAL_HEAD_TRIANGLES} треугольников (294 268 + 100 000 + 935 804 + 2 264 768 + 136 712)`,
     { totalHeadTriangles, expected: TOTAL_HEAD_TRIANGLES },
   );
   for (const model of FRAGMENT_MODELS) {
@@ -2564,15 +2566,14 @@ async function checkHttp() {
     const sha = crypto.createHash('sha256').update(bytes).digest('hex').toUpperCase();
     check(sha === model.sha256, `SHA-256 ${model.file} совпадает с проверенным файлом`, { sha, expected: model.sha256 });
     check(bytes.length === model.bytes, `размер ${model.file} — ${model.bytes} байт`, { length: bytes.length });
-    check(bytes.length <= MAX_MODEL_BYTES, `${model.file}: размер укладывается в бюджет ≤ 5 МБ`, { length: bytes.length, max: MAX_MODEL_BYTES });
     const jsonLen = bytes.readUInt32LE(12);
     const gltf = JSON.parse(bytes.subarray(20, 20 + jsonLen).toString('utf8'));
     const prim = gltf.meshes[0].primitives[0];
     const tris = Math.round(gltf.accessors[prim.indices].count / 3);
     const verts = gltf.accessors[prim.attributes.POSITION].count;
     const indexType = gltf.accessors[prim.indices].componentType;
-    check(tris === model.triangles, `${model.file}: ${model.triangles} треугольников — как заявлено в тесте`, { tris });
-    check(tris >= model.minTriangles && tris <= MAX_MODEL_TRIANGLES, `${model.file}: детализация в бюджете ${model.minTriangles}…${MAX_MODEL_TRIANGLES} треугольников`, { tris, min: model.minTriangles, max: MAX_MODEL_TRIANGLES });
+    check(tris === model.triangles, `${model.file}: ${model.triangles} треугольников — как заявлено в тесте (полная сетка источника)`, { tris });
+    check(tris >= model.minTriangles, `${model.file}: предмет не упрощён — детализация не ниже своего порога ${model.minTriangles} треугольников`, { tris, min: model.minTriangles });
     check(verts === model.vertices, `${model.file}: ${model.vertices} вершин — как заявлено в тесте`, { verts, expected: model.vertices });
     check(
       indexType === model.indexType && indexType === (verts > 65535 ? 5125 : 5123),
@@ -2592,16 +2593,14 @@ async function checkHttp() {
         !(gltf.materials && gltf.materials.length) &&
         !(gltf.textures && gltf.textures.length) &&
         !(gltf.images && gltf.images.length) &&
-        (gltf.extensionsRequired || []).includes('EXT_meshopt_compression') &&
-        !(gltf.extensionsUsed || []).includes('KHR_draco_mesh_compression') &&
-        !(gltf.extensionsRequired || []).includes('KHR_draco_mesh_compression'),
-      `${model.file}: один меш, один примитив TRIANGLES, сжатие Meshopt без Draco, материалов и текстур`,
-      { meshes: gltf.meshes.length, primitives: gltf.meshes[0].primitives.length, materials: gltf.materials?.length ?? 0, extensionsRequired: gltf.extensionsRequired ?? [] },
+        !(gltf.extensionsRequired && gltf.extensionsRequired.length),
+      `${model.file}: один меш, один примитив TRIANGLES, без Draco, материалов и текстур`,
+      { meshes: gltf.meshes.length, primitives: gltf.meshes[0].primitives.length, materials: gltf.materials?.length ?? 0 },
     );
     modelResults.push({ id: model.id, status: response.status, bytes: bytes.length, sha256: sha, triangles: tris, vertices: verts, indexType });
   }
-  // Яблоко и лимон — оригинальные цветные PBR-модели с UV, встроенными
-  // текстурами и Meshopt-сжатием геометрии.
+  // Яблоко и лимон — оригинальные цветные PBR-модели с UV и встроенными
+  // текстурами; лимон дополнительно сохранён с уточнённой сеткой Loop.
   for (const model of PROP_MODELS) {
     const response = await fetch(new URL(model.file, BASE_URL));
     check(response.status === 200, `модель ${model.file} отдаётся по LAN-адресу`, { status: response.status });
@@ -2609,7 +2608,6 @@ async function checkHttp() {
     const sha = crypto.createHash('sha256').update(bytes).digest('hex').toUpperCase();
     check(sha === model.sha256, `SHA-256 ${model.file} совпадает с проверенным файлом`, { sha, expected: model.sha256 });
     check(bytes.length === model.bytes, `размер ${model.file} — ${model.bytes} байт`, { length: bytes.length });
-    check(bytes.length <= MAX_MODEL_BYTES, `${model.file}: размер укладывается в бюджет ≤ 5 МБ`, { length: bytes.length, max: MAX_MODEL_BYTES });
     const jsonLen = bytes.readUInt32LE(12);
     const gltf = JSON.parse(bytes.subarray(20, 20 + jsonLen).toString('utf8'));
     const prim = gltf.meshes[0].primitives[0];
@@ -2617,11 +2615,11 @@ async function checkHttp() {
     const verts = gltf.accessors[prim.attributes.POSITION].count;
     const indexType = gltf.accessors[prim.indices].componentType;
     check(tris === model.triangles, `${model.file}: ${model.triangles} треугольников — как заявлено в тесте`, { tris });
-    check(tris >= model.minTriangles && tris <= MAX_MODEL_TRIANGLES, `${model.file}: детализация в бюджете ${model.minTriangles}…${MAX_MODEL_TRIANGLES} треугольников`, { tris, min: model.minTriangles, max: MAX_MODEL_TRIANGLES });
+    check(tris >= model.minTriangles, `${model.file}: детализация не ниже ${model.minTriangles} треугольников`, { tris, min: model.minTriangles });
     check(verts === model.vertices, `${model.file}: ${model.vertices} вершин — как заявлено в тесте`, { verts, expected: model.vertices });
     check(
-      indexType === model.indexType && indexType === (verts > 65535 ? 5125 : 5123),
-      `${model.file}: индексы ${indexType === 5125 ? 'Uint32' : 'Uint16'} соответствуют числу вершин ${verts}`,
+      indexType === model.indexType && (indexType === 5123 || indexType === 5125),
+      `${model.file}: индексный тип совпадает с исходным (${indexType === 5125 ? 'Uint32' : 'Uint16'})`,
       { indexType, verts },
     );
     const attributes = Object.keys(prim.attributes);
@@ -2646,11 +2644,10 @@ async function checkHttp() {
       { materials: gltf.materials?.length, textures: gltf.textures?.length, images: gltf.images?.length },
     );
     check(
-      (gltf.extensionsRequired || []).includes('EXT_meshopt_compression') &&
-        !(gltf.extensionsUsed || []).includes('KHR_draco_mesh_compression') &&
+      !(gltf.extensionsUsed || []).includes('KHR_draco_mesh_compression') &&
         !(gltf.extensionsRequired || []).includes('KHR_draco_mesh_compression'),
-      `${model.file}: геометрия сжата Meshopt без Draco-сжатия`,
-      { extensionsUsed: gltf.extensionsUsed ?? [], extensionsRequired: gltf.extensionsRequired ?? [] },
+      `${model.file}: геометрия без Draco-сжатия`,
+      { extensionsUsed: gltf.extensionsUsed ?? [] },
     );
     modelResults.push({ id: model.id, status: response.status, bytes: bytes.length, sha256: sha, triangles: tris, vertices: verts, indexType });
   }

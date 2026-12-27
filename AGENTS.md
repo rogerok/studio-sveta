@@ -3,7 +3,7 @@
 Целевая среда: **iPad Safari** (жёсткий лимит памяти WebKit ~300–500 МБ) и десктоп. Стек: Vite, TypeScript, Three.js (WebGL2).
 
 ## Память и WebGL
-- **GLB-ассеты:** ориентир ≤100k треугольников и ≤5 МБ на модель (сжатие Meshopt/Draco). При переключении модели прежняя незавершённая загрузка отменяется (`AbortController`).
+- **GLB-ассеты:** никогда не децимировать, не квантовать с потерей и не ухудшать геометрию, нормали или текстуры `.glb`-моделей — всегда сохранять их исходное полное качество. При переключении модели прежняя незавершённая загрузка отменяется (`AbortController`).
 - **Жизненный цикл GPU/медиа-ресурсов:** каждый `WebGLRenderTarget`, `BufferGeometry`, `Material`, `Texture` и `shadow.map` должен явно освобождаться (`dispose()` или сжатие `setSize(1, 1)`) при выходе из режима (Анализ, Прищур, экспорт PNG, удаление/отключение лампы). Для `ImageBitmap` вызывать `.close()`. Временные `<canvas>` экспорта всегда обнулять (`width = height = 0`) в `try/finally`.
 - **Без висячих ссылок:** не оставлять `THREE.Material`/`Texture`/`Mesh` в долгоживущих `Map`/`Set` после `dispose()` — удалять синхронно.
 - **WebGL2 capabilities:** поддержку MSAA для `RGBA16F` проверять через `gl.getInternalformatParameter(gl.RENDERBUFFER, gl.RGBA16F, gl.SAMPLES)`, а не общий `MAX_SAMPLES`.

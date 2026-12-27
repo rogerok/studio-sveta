@@ -4,7 +4,6 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as ThreeNamespace from 'three';
 import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { createDefaultState, type SceneState } from '../src/state';
 import type { SubjectId } from '../src/subjects';
 
@@ -18,7 +17,6 @@ interface ParseCall {
 }
 
 const mockHarness = vi.hoisted(() => ({
-  meshoptDecoders: [] as unknown[],
   loadCalls: 0,
   parseCalls: [] as ParseCall[],
   parseHandler: null as
@@ -38,11 +36,6 @@ vi.mock('three/examples/jsm/loaders/GLTFLoader.js', async () => {
   return {
     ...actual,
     GLTFLoader: class MockGLTFLoader {
-      setMeshoptDecoder(decoder: unknown): this {
-        mockHarness.meshoptDecoders.push(decoder);
-        return this;
-      }
-
       load(): void {
         mockHarness.loadCalls += 1;
         throw new Error('GLTFLoader.load не должен вызываться — используйте fetch + parse (#8)');
@@ -373,7 +366,6 @@ function setupSceneHarness(options: { autoAbortOnSignal?: boolean } = {}) {
 
 describe('отмена незавершённой загрузки GLB через AbortController (#8)', () => {
   beforeEach(() => {
-    mockHarness.meshoptDecoders = [];
     mockHarness.loadCalls = 0;
     mockHarness.parseCalls = [];
     mockHarness.parseHandler = (data, _path, onLoad) => {
@@ -754,17 +746,12 @@ describe('отмена незавершённой загрузки GLB чере�
     }
   });
 
-  it('сохраняет MeshoptDecoder на GLTFLoader и реальный GLTFLoader.parse декодирует сжатый Meshopt GLB', async () => {
-    const { scene } = setupSceneHarness();
-    expect(mockHarness.meshoptDecoders).toContain(MeshoptDecoder);
-    scene.dispose();
-
-    // Проверяем реальный GLTFLoader.parse с MeshoptDecoder на сжатом head_structure.glb.
+  it('реальный GLTFLoader.parse декодирует исходный полнокачественный head_structure.glb', async () => {
+    // Проверяем реальный GLTFLoader.parse на исходном несжатом head_structure.glb (полное качество).
     const { GLTFLoader: RealGLTFLoader } = await vi.importActual<
       typeof import('three/examples/jsm/loaders/GLTFLoader.js')
     >('three/examples/jsm/loaders/GLTFLoader.js');
     const loader = new RealGLTFLoader();
-    loader.setMeshoptDecoder(MeshoptDecoder);
 
     const fileBytes = readFileSync(resolve(ROOT_DIR, 'public/models/head_structure.glb'));
     const buffer = fileBytes.buffer.slice(fileBytes.byteOffset, fileBytes.byteOffset + fileBytes.byteLength);
@@ -787,6 +774,7 @@ describe('отмена незавершённой загрузки GLB чере�
       geom.dispose();
     });
     expect(meshCount).toBeGreaterThan(0);
-    expect(triangleCount).toBeGreaterThan(1000);
+    // Защита от случайной децимации исходной обрубовки (оригинал: 294 268 треугольников).
+    expect(triangleCount).toBeGreaterThanOrEqual(250_000);
   });
 });
