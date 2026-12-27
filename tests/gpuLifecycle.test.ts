@@ -39,10 +39,6 @@ const mockHarness = vi.hoisted(() => ({
 
 vi.mock('three/examples/jsm/loaders/GLTFLoader.js', () => ({
   GLTFLoader: class MockGLTFLoader {
-    setMeshoptDecoder(): this {
-      return this;
-    }
-
     parse(
       data: ArrayBuffer,
       _path: string,
