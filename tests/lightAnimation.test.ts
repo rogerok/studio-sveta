@@ -4,7 +4,7 @@ import {
   MAX_TICK_MS,
   nextAzimuth,
 } from '../src/lightAnimation';
-import { SceneHistory, sceneValuesEqual } from '../src/history';
+import { SceneHistory, isUndoAvailable, sceneValuesEqual } from '../src/history';
 import { LightPanel } from '../src/light';
 import {
   createDefaultState,
@@ -468,5 +468,32 @@ describe('порядок истории Undo при остановке аним�
     expect(sceneValuesEqual(firstUndo, afterAnimation)).toBe(true);
     const secondUndo = coord.undo()!;
     expect(sceneValuesEqual(secondUndo, start)).toBe(true);
+  });
+
+  it('при пустой истории кнопка «Отменить» становится доступной с первым сдвигом анимации и возвращает 322° (#34)', () => {
+    const start = createDefaultState();
+    const coord = createAnimationCoordinator(start);
+    expect(coord.history.canUndo).toBe(false);
+    expect(
+      isUndoAvailable({ historyCanUndo: coord.history.canUndo, hasActiveLightAnimationDelta: false }),
+    ).toBe(false);
+
+    coord.startLightAnimation();
+    coord.tickAnimation(120);
+    expect(coord.getState().azimuth).not.toBe(start.azimuth);
+    const canUndoDuringAnimation = isUndoAvailable({
+      historyCanUndo: coord.history.canUndo,
+      hasActiveLightAnimationDelta:
+        coord.isAnimating() && !sceneValuesEqual(coord.getState(), start),
+    });
+    expect(canUndoDuringAnimation).toBe(true);
+
+    const restored = coord.undo()!;
+    expect(coord.isAnimating()).toBe(false);
+    expect(restored.azimuth).toBe(start.azimuth);
+    expect(coord.history.canUndo).toBe(false);
+    expect(
+      isUndoAvailable({ historyCanUndo: coord.history.canUndo, hasActiveLightAnimationDelta: false }),
+    ).toBe(false);
   });
 });

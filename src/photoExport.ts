@@ -300,6 +300,16 @@ function isValidPlacement(
 }
 
 /**
+ * Освобождает пиксельный буфер временного 2D-холста: на iPad Safari буферы
+ * 2360×2360 (~22 МБ каждый) нужно обнулять явно в try/finally (#14).
+ */
+export function releaseCanvas(canvas: HTMLCanvasElement | null | undefined): void {
+  if (!canvas) return;
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
+/**
  * Собирает неподвижный PNG-кадр: фон + только что отрисованная 3D-сцена.
  * Никаких элементов интерфейса, подсказок, панели или рамки сюда не
  * попадает. Размер холста равен размеру буфера WebGL (на iPad 2× CSS).
@@ -320,17 +330,25 @@ export function composeExportCanvas(
   out.width = width;
   out.height = height;
   const context = out.getContext('2d');
-  if (!context) throw new Error('Браузер не дал подготовить картинку');
-  if (background === 'silhouette') {
-    context.fillStyle = SILHOUETTE_BACKGROUND_COLOR;
-    context.fillRect(0, 0, width, height);
-  } else {
-    paintSceneBackground(context, width, height, placement);
+  if (!context) {
+    releaseCanvas(out);
+    throw new Error('Браузер не дал подготовить картинку');
   }
-  // Холст WebGL рисуем без изменений поверх фона — это ровно тот кадр,
-  // который видит художник под прозрачным интерфейсом.
-  context.drawImage(sceneCanvas, 0, 0, width, height);
-  return out;
+  try {
+    if (background === 'silhouette') {
+      context.fillStyle = SILHOUETTE_BACKGROUND_COLOR;
+      context.fillRect(0, 0, width, height);
+    } else {
+      paintSceneBackground(context, width, height, placement);
+    }
+    // Холст WebGL рисуем без изменений поверх фона — это ровно тот кадр,
+    // который видит художник под прозрачным интерфейсом.
+    context.drawImage(sceneCanvas, 0, 0, width, height);
+    return out;
+  } catch (error) {
+    releaseCanvas(out);
+    throw error;
+  }
 }
 
 /**
@@ -348,6 +366,42 @@ export function canvasToPngBlob(canvas: HTMLCanvasElement): Blob {
   const bytes = new Uint8Array(binary.length);
   for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
   return new Blob([bytes], { type: PNG_MIME_TYPE });
+}
+
+/**
+ * Асинхронно превращает холст в PNG через `canvas.toBlob` без промежуточной
+ * base64-строки и побайтового цикла на основном потоке (#14). Используется на
+ * компьютере и в браузерах без файлового `navigator.share`; если `toBlob`
+ * недоступен или вернул пустой/не-PNG результат, откатывается к синхронному
+ * `canvasToPngBlob`.
+ */
+export function canvasToPngBlobAsync(canvas: HTMLCanvasElement): Promise<Blob> {
+  const fallback = (
+    resolve: (blob: Blob) => void,
+    reject: (reason?: unknown) => void,
+  ): void => {
+    try {
+      resolve(canvasToPngBlob(canvas));
+    } catch (error) {
+      reject(error);
+    }
+  };
+  if (typeof canvas.toBlob !== 'function') {
+    return new Promise<Blob>((resolve, reject) => fallback(resolve, reject));
+  }
+  return new Promise<Blob>((resolve, reject) => {
+    try {
+      canvas.toBlob((blob) => {
+        if (blob && blob.size > 0 && (blob.type === PNG_MIME_TYPE || blob.type === '')) {
+          resolve(blob.type === PNG_MIME_TYPE ? blob : new Blob([blob], { type: PNG_MIME_TYPE }));
+          return;
+        }
+        fallback(resolve, reject);
+      }, PNG_MIME_TYPE);
+    } catch {
+      fallback(resolve, reject);
+    }
+  });
 }
 
 /** Запускает обычное скачивание файла — на iPad оно попадает в «Файлы». */
@@ -395,4 +449,23 @@ export function canSharePngFile(
   } catch {
     return false;
   }
+}
+
+/**
+ * Проверяет доступность файлового «Поделиться» по 4-байтовой PNG-пробе,
+ * чтобы выбрать синхронный (Safari share) или асинхронный (`toBlob`) путь
+ * кодирования до выделения буферов PNG (#14).
+ */
+export function supportsPngFileShare(
+  shareNavigator: Pick<Navigator, 'share' | 'canShare'> | null | undefined,
+  fileName: string = 'probe.png',
+): boolean {
+  if (!shareNavigator) return false;
+  if (typeof shareNavigator.share !== 'function' || typeof shareNavigator.canShare !== 'function') {
+    return false;
+  }
+  const probe = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], fileName, {
+    type: PNG_MIME_TYPE,
+  });
+  return canSharePngFile(shareNavigator, probe);
 }

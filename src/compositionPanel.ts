@@ -37,6 +37,33 @@ import type { SightingAxisLabel } from './sighting';
 export type CompositionTool = 'sighting' | 'picker' | null;
 export type CompositionTab = 'tone' | 'composition';
 
+export interface OverlayWheelContext {
+  readonly activeTool: CompositionTool;
+  readonly ready: boolean;
+  readonly fatalShown: boolean;
+  readonly drawingActive: boolean;
+  readonly modalOpen: boolean;
+  readonly hasSightingDraft: boolean;
+}
+
+/**
+ * Пропускать ли событие `wheel` над SVG-оверлеем композиции в `onWheelZoom` (#23).
+ *
+ * Когда активен «Визир» или «Пипетка», колесо мыши масштабирует кадр так же,
+ * как обещает подсказка `COMPOSITION_HINT_MOUSE`, кроме момента активного
+ * ведения черновика линии (чтобы зум не сбивал незавершённый штрих).
+ */
+export function shouldForwardOverlayWheel(context: OverlayWheelContext): boolean {
+  return (
+    context.activeTool !== null &&
+    context.ready &&
+    !context.fatalShown &&
+    !context.drawingActive &&
+    !context.modalOpen &&
+    !context.hasSightingDraft
+  );
+}
+
 /** Пустой readout: короткая подсказка, когда инструмент ещё не выбран. */
 export const COMPOSITION_READOUT_IDLE = 'Выберите инструмент';
 export const COMPOSITION_READOUT_SIGHTING = 'Проведите по кадру: две точки · Shift или удержание — углы 45°';

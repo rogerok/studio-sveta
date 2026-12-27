@@ -1456,7 +1456,10 @@ async function cleanPageShot(page, name) {
 /* Браузер: сессии, снимки, состояние, жесты                           */
 /* ------------------------------------------------------------------ */
 
-async function withSession({ viewport, seed, breakStorage = false, desktop = false, init = null }, fn) {
+async function withSession(
+  { viewport, seed, breakStorage = false, desktop = false, init = null, isExpectedRequestFailure = null },
+  fn,
+) {
   const context = await browser.newContext({
     viewport,
     deviceScaleFactor: DPR,
@@ -1501,9 +1504,13 @@ async function withSession({ viewport, seed, breakStorage = false, desktop = fal
     if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`);
   });
   page.on('pageerror', (error) => errors.push(`pageerror: ${error.message}`));
-  page.on('requestfailed', (request) =>
-    errors.push(`requestfailed: ${request.url()} ${request.failure()?.errorText ?? ''}`),
-  );
+  page.on('requestfailed', (request) => {
+    const errorText = request.failure()?.errorText ?? '';
+    if (typeof isExpectedRequestFailure === 'function' && isExpectedRequestFailure(request, errorText)) {
+      return;
+    }
+    errors.push(`requestfailed: ${request.url()} ${errorText}`);
+  });
   page.on('response', (response) => {
     if (response.status() >= 400) errors.push(`http ${response.status()}: ${response.url()}`);
   });
@@ -4474,8 +4481,14 @@ async function sectionLightAnimation() {
       live: started.attrs.liveStatus,
     });
 
-    /* --- в. Лампа идёт: сохранённый азимут уходит от 322° --- */
+    /* --- в. Лампа идёт: сохранённый азимут уходит от 322°, «Отменить» доступна (#34) --- */
     const firstRun = await waitAzimuthMoved('первый запуск «Анимация»');
+    const duringFirstRun = await domInfo(page);
+    check(
+      duringFirstRun.attrs.undoDisabled === false && duringFirstRun.app.canUndo === 'true',
+      '#34: при пустой истории кнопка «Отменить» становится доступной во время анимации света',
+      { undoDisabled: duringFirstRun.attrs.undoDisabled, canUndo: duringFirstRun.app.canUndo },
+    );
 
     /* --- г. Нажатие на уже выбранный «Белый» останавливает бег, не меняя цвет --- */
     await page.locator('#color-white').tap();
@@ -4544,6 +4557,41 @@ async function sectionLightAnimation() {
     const drawingUndoAzimuth = afterDrawingUndo?.azimuth ?? null;
     check(drawingUndoAzimuth === 322, 'после «Для рисования» одна «Отменить» возвращает сохранённый азимут 322°', { azimuth: drawingUndoAzimuth });
 
+    /* --- з. #34: при пустой истории клик по «Отменить» прямо во время бега останавливает анимацию и возвращает 322° --- */
+    const beforeDirectUndo = await domInfo(page);
+    check(
+      beforeDirectUndo.attrs.undoDisabled === true && beforeDirectUndo.app.canUndo === 'false',
+      '#34: перед прямым тестом анимации история пуста («Отменить» disabled)',
+      { undoDisabled: beforeDirectUndo.attrs.undoDisabled, canUndo: beforeDirectUndo.app.canUndo },
+    );
+    await page.locator('#light-animation').tap();
+    await settleAnnounce();
+    const fourthRun = await waitAzimuthMoved('четвёртый запуск для прямого Undo (#34)');
+    const duringFourth = await domInfo(page);
+    check(
+      duringFourth.attrs.undoDisabled === false && duringFourth.app.canUndo === 'true',
+      '#34: во время анимации на пустой истории кнопка «Отменить» активна (disabled=false, canUndo=true)',
+      { undoDisabled: duringFourth.attrs.undoDisabled, canUndo: duringFourth.app.canUndo },
+    );
+    await page.locator('#undo').tap();
+    await settleAnnounce();
+    const afterDirectUndoState = await readStateAfterSave(page, 340);
+    const afterDirectUndoDom = await domInfo(page);
+    const directUndoPressed = await animationPressed();
+    check(
+      directUndoPressed === 'false' &&
+        afterDirectUndoState?.azimuth === 322 &&
+        afterDirectUndoDom.attrs.undoDisabled === true &&
+        afterDirectUndoDom.app.canUndo === 'false',
+      '#34: клик по «Отменить» во время анимации останавливает её, возвращает азимут 322° и снова отключает кнопку',
+      {
+        pressed: directUndoPressed,
+        azimuth: afterDirectUndoState?.azimuth ?? null,
+        undoDisabled: afterDirectUndoDom.attrs.undoDisabled,
+        canUndo: afterDirectUndoDom.app.canUndo,
+      },
+    );
+
     serialize(section, {
       initialPressed,
       started: { pressed: startedPressed, live: started.attrs.liveStatus },
@@ -4552,6 +4600,12 @@ async function sectionLightAnimation() {
       undoAfterColor: { azimuth: colorUndoAzimuth, color: colorUndoColor },
       done: { pressed: donePressed, live: afterDone.attrs.liveStatus, azimuthBeforeUndo: secondRun.saved?.azimuth ?? null, undoAzimuth: doneUndoAzimuth },
       drawing: { pressed: drawingPressed, azimuthBeforeUndo: thirdRun.saved?.azimuth ?? null, undoAzimuth: drawingUndoAzimuth },
+      directUndoDuringAnimation: {
+        azimuthBeforeUndo: fourthRun.saved?.azimuth ?? null,
+        undoAzimuth: afterDirectUndoState?.azimuth ?? null,
+        pressedAfter: directUndoPressed,
+        undoDisabledAfter: afterDirectUndoDom.attrs.undoDisabled,
+      },
     });
   });
 }
@@ -12906,7 +12960,15 @@ async function sectionModelLoadingGate() {
   });
 
   /* --- Б. Регресс отмены: Undo во время загрузки черепа возвращает Давида и снимает замок --- */
-  await withSession({ viewport: PORTRAIT, seed: { ...DEFAULT_STATE, subject: 'david', hasRotated: true } }, async ({ page }) => {
+  await withSession(
+    {
+      viewport: PORTRAIT,
+      seed: { ...DEFAULT_STATE, subject: 'david', hasRotated: true },
+      // PR #37 (#8): Undo во время загрузки намеренно отменяет fetch models/skull.glb через AbortController.
+      isExpectedRequestFailure: (request, errorText) =>
+        errorText === 'net::ERR_ABORTED' && request.url().endsWith('/models/skull.glb'),
+    },
+    async ({ page }) => {
     const start = await domInfo(page);
     check(
       start.app.ready === 'true' && start.app.mode === 'normal' && start.attrs.canvasLabel.includes('Давид'),
@@ -17040,6 +17102,171 @@ async function sectionComposition() {
     );
   });
 
+  /* --- 23.7б Регрессии #33 (отмена замеров без отката сцены) и #35 (смена вкладок) --- */
+  await withSession({ viewport: { width: 1366, height: 768 }, desktop: true, seed: { ...DEFAULT_STATE, hasRotated: true } }, async ({ page }) => {
+    // 1) #35: Визир → замер → вкладка «Тон» → вкладка «Композиция»: следы инструмента сняты, readout нейтральный.
+    await compositionOpen(page);
+    await compositionTab(page, 'composition');
+    await compositionToggle(page, 'sighting');
+    const info35 = await compositionDom(page);
+    const area35 = compositionPlayArea(info35);
+    const sx1 = Math.round(area35.left + area35.width * 0.3);
+    const sy1 = Math.round(area35.top + area35.height * 0.35);
+    await page.mouse.move(sx1, sy1);
+    await page.mouse.down();
+    await page.mouse.move(sx1 + 120, sy1 + 85, { steps: 6 });
+    await page.mouse.up();
+    await page.waitForTimeout(200);
+    const measured35 = await compositionDom(page);
+    check(
+      measured35.overlay.sighting !== null && measured35.readout.data.kind === 'sighting',
+      '23.7б (#35): замер визира отображается перед сменой вкладки',
+      { readout: measured35.readout.text },
+    );
+    await compositionTab(page, 'tone');
+    const onTone35 = await compositionDom(page);
+    await compositionTab(page, 'composition');
+    const backComp35 = await compositionDom(page);
+    check(
+      onTone35.app.compositionTool === 'none' &&
+        onTone35.overlay.sighting === null &&
+        backComp35.app.compositionTool === 'none' &&
+        backComp35.tools.sighting.ariaPressed === 'false' &&
+        backComp35.overlay.sighting === null &&
+        backComp35.overlay.hidden === true &&
+        backComp35.readout.text === 'Выберите инструмент' &&
+        backComp35.readout.data.kind === 'idle' &&
+        (await page.locator('#undo').isDisabled()) === true,
+      '23.7б (#35): переход «Композиция» → «Тон» → «Композиция» снимает визир, убирает линию и возвращает нейтральный readout без шага истории',
+      { onTone: onTone35.overlay, back: { tool: backComp35.app.compositionTool, readout: backComp35.readout, overlay: backComp35.overlay } },
+    );
+
+    // #35 для «Пипетки»: проба → «Тон» → «Композиция» → нет маркера, нейтральный readout, перетаскивание вращает модель.
+    await compositionToggle(page, 'picker');
+    await page.mouse.click(sx1 + 60, sy1 + 40);
+    await page.waitForTimeout(200);
+    await compositionTab(page, 'tone');
+    await compositionTab(page, 'composition');
+    const backPicker35 = await compositionDom(page);
+    check(
+      backPicker35.app.compositionTool === 'none' &&
+        backPicker35.tools.picker.ariaPressed === 'false' &&
+        backPicker35.overlay.sample === null &&
+        backPicker35.readout.text === 'Выберите инструмент' &&
+        backPicker35.readout.data.kind === 'idle',
+      '23.7б (#35): после «Пипетка → проба → Тон → Композиция» маркер и readout очищены',
+      { readout: backPicker35.readout, sample: backPicker35.overlay.sample },
+    );
+
+    // 2) #33: поворот → яркость → зум → визир ×2 → Отменить ×3 (сцена не откатывается на первых двух отменах!).
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(220);
+    // Шаг 1: поворот модели
+    await page.mouse.move(460, 380);
+    await page.mouse.down();
+    await page.mouse.move(580, 360, { steps: 8 });
+    await page.mouse.up();
+    const afterRotate33 = await readStateAfterSave(page, 320);
+    check(Math.abs(afterRotate33.yaw - DEFAULT_STATE.yaw) > 5, '23.7б (#33): поворот модели зафиксирован', { yaw: afterRotate33.yaw });
+
+    // Шаг 2: яркость света 55%
+    await page.locator('#light-trigger').click();
+    await page.waitForSelector('#app[data-panel="open"]');
+    await page.waitForTimeout(220);
+    await page.evaluate(() => {
+      const slider = document.getElementById('light-brightness');
+      slider.value = '55';
+      slider.dispatchEvent(new Event('input', { bubbles: true }));
+      slider.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('#app[data-panel="closed"]');
+    const afterLight33 = await readStateAfterSave(page, 320);
+    check(afterLight33.primaryLight.intensity === 55, '23.7б (#33): яркость 55% зафиксирована', { intensity: afterLight33.primaryLight.intensity });
+
+    // Шаг 3: зум колесом
+    await page.mouse.move(460, 380);
+    await page.mouse.wheel(0, -320);
+    await page.waitForTimeout(450);
+    const afterZoom33 = await readStateAfterSave(page, 240);
+    check(afterZoom33.zoom > 1.15, '23.7б (#33): зум колесом зафиксирован', { zoom: afterZoom33.zoom });
+
+    // Открываем «Анализ» → «Композиция» → «Визир» и делаем два замера
+    await compositionOpen(page);
+    await compositionTab(page, 'composition');
+    await compositionToggle(page, 'sighting');
+    const info33 = await compositionDom(page);
+    const area33 = compositionPlayArea(info33);
+    const m1a = { x: Math.round(area33.left + area33.width * 0.28), y: Math.round(area33.top + area33.height * 0.3) };
+    const m1b = { x: m1a.x + 130, y: m1a.y + 100 };
+    await page.mouse.move(m1a.x, m1a.y);
+    await page.mouse.down();
+    await page.mouse.move(m1b.x, m1b.y, { steps: 6 });
+    await page.mouse.up();
+    await page.waitForTimeout(200);
+    const domM1 = await compositionDom(page);
+
+    const m2a = { x: Math.round(area33.left + area33.width * 0.45), y: Math.round(area33.top + area33.height * 0.25) };
+    const m2b = { x: m2a.x + 65, y: m2a.y + 115 };
+    await page.mouse.move(m2a.x, m2a.y);
+    await page.mouse.down();
+    await page.mouse.move(m2b.x, m2b.y, { steps: 6 });
+    await page.mouse.up();
+    await page.waitForTimeout(200);
+    const domM2 = await compositionDom(page);
+    check(
+      domM1.readout.data.kind === 'sighting' && domM2.readout.data.kind === 'sighting' && domM2.readout.text !== domM1.readout.text,
+      '23.7б (#33): два разных замера визира выполнены поверх настроенной сцены',
+      { m1: domM1.readout.text, m2: domM2.readout.text },
+    );
+
+    // Отмена #1: возвращает замер #1, не трогая zoom/яркость/yaw!
+    await page.locator('#undo').click();
+    await page.waitForTimeout(240);
+    const undo1State = await readStateAfterSave(page, 220);
+    const undo1Dom = await compositionDom(page);
+    check(
+      undo1Dom.readout.text === domM1.readout.text &&
+        undo1Dom.overlay.sighting !== null &&
+        undo1State.zoom === afterZoom33.zoom &&
+        undo1State.primaryLight.intensity === 55 &&
+        undo1State.yaw === afterRotate33.yaw,
+      '23.7б (#33): Отменить #1 откатывает второй замер к первому и не трогает zoom/яркость/поворот',
+      { readout: undo1Dom.readout.text, expected: domM1.readout.text, zoom: undo1State.zoom, intensity: undo1State.primaryLight.intensity, yaw: undo1State.yaw },
+    );
+
+    // Отмена #2 (Ctrl+Z): убирает первый замер и возвращает подсказку визира, сцена всё ещё не тронута!
+    await page.keyboard.press('Control+z');
+    await page.waitForTimeout(240);
+    const undo2State = await readStateAfterSave(page, 220);
+    const undo2Dom = await compositionDom(page);
+    check(
+      undo2Dom.overlay.sighting === null &&
+        undo2Dom.readout.data.kind === 'sighting-prompt' &&
+        undo2Dom.tools.sighting.ariaPressed === 'true' &&
+        undo2State.zoom === afterZoom33.zoom &&
+        undo2State.primaryLight.intensity === 55 &&
+        undo2State.yaw === afterRotate33.yaw,
+      '23.7б (#33): Отменить #2 (Ctrl+Z) снимает первый замер и возвращает подсказку визира без отката сцены',
+      { readout: undo2Dom.readout, sighting: undo2Dom.overlay.sighting, zoom: undo2State.zoom },
+    );
+
+    // Отмена #3: теперь откатывает zoom обратно к 1.0, не оставляя устаревшей линии!
+    await page.locator('#undo').click();
+    await page.waitForTimeout(240);
+    const undo3State = await readStateAfterSave(page, 220);
+    const undo3Dom = await compositionDom(page);
+    check(
+      undo3State.zoom === 1 &&
+        undo3State.primaryLight.intensity === 55 &&
+        undo3State.yaw === afterRotate33.yaw &&
+        undo3Dom.overlay.sighting === null &&
+        undo3Dom.readout.data.kind === 'sighting-prompt',
+      '23.7б (#33): Отменить #3 откатывает масштаб (zoom → 1), оставляя яркость и поворот целыми и без устаревшего замера',
+      { zoom: undo3State.zoom, intensity: undo3State.primaryLight.intensity, readout: undo3Dom.readout },
+    );
+  });
+
   // Миграция реалистичного снимка v7 при первом действии в v8.
   const v7Seed = {
     version: 7,
@@ -17993,6 +18220,7 @@ async function sectionCameraFraming() {
     );
     await page.keyboard.press('Control+z');
     const undoDrag = await readStateAfterSave(page, 340);
+    const undoDragDom = await cam24ToolDom(page);
     check(
       Math.abs(undoDrag.panX - beforeDrag.panX) < 0.003 &&
         Math.abs(undoDrag.panY - beforeDrag.panY) < 0.003 &&
@@ -18001,6 +18229,18 @@ async function sectionCameraFraming() {
       '24.2: после двухпальцевого перемещения при активной «Пипетке» ровно одна «Отменить» возвращает кадр',
       { panX: undoDrag.panX, panY: undoDrag.panY, zoom: undoDrag.zoom },
     );
+    check(
+      undoDragDom.pickerPressed === 'true' &&
+        undoDragDom.capturing === true &&
+        undoDragDom.sampleCount === 0 &&
+        undoDragDom.readoutKind === 'picker-prompt',
+      '24.2 (#33): отмена сдвига сцены снимает устаревший маркер пробы, оставляя «Пипетку» активной',
+      undoDragDom,
+    );
+
+    // Новая проба перед щипком: проверяем сохранение свежей пробы через двухпальцевый pinch.
+    await page.mouse.click(ox - 30, oy + 10);
+    await page.waitForTimeout(180);
 
     // Одновременное перемещение и масштабирование (щипок со сдвигом середины).
     const beforePinch = await readStateAfterSave(page, 240);
@@ -18042,28 +18282,48 @@ async function sectionCameraFraming() {
       { zoom: undoPinch.zoom, panX: undoPinch.panX, panY: undoPinch.panY },
     );
 
-    // Колесо над оверлеем активного инструмента по-прежнему не масштабирует кадр.
+    // #23: Колесо над оверлеем активного инструмента масштабирует кадр (как обещает подсказка)
+    // и не выключает инструмент; одна «Отменить» возвращает прежний масштаб.
     const beforeWheelOverlay = await readStateAfterSave(page, 240);
     await page.mouse.move(ox, oy);
     await page.mouse.wheel(0, -300);
     await page.waitForTimeout(420);
     const afterWheelOverlay = await readStateAfterSave(page, 160);
+    const afterWheelDom = await cam24ToolDom(page);
     check(
-      afterWheelOverlay.zoom === beforeWheelOverlay.zoom &&
-        afterWheelOverlay.panX === beforeWheelOverlay.panX &&
-        afterWheelOverlay.panY === beforeWheelOverlay.panY,
-      '24.2: колесо над оверлеем активного инструмента не масштабирует кадр',
-      { before: beforeWheelOverlay.zoom, after: afterWheelOverlay.zoom },
+      afterWheelOverlay.zoom > beforeWheelOverlay.zoom * 1.15 &&
+        afterWheelOverlay.yaw === base.yaw &&
+        afterWheelOverlay.pitch === base.pitch &&
+        afterWheelDom.pickerPressed === 'true' &&
+        afterWheelDom.capturing === true,
+      '24.2 (#23): колесо над оверлеем активного инструмента масштабирует кадр и оставляет инструмент готовым',
+      { before: beforeWheelOverlay.zoom, after: afterWheelOverlay.zoom, dom: afterWheelDom },
+    );
+    await page.keyboard.press('Control+z');
+    const undoWheelOverlay = await readStateAfterSave(page, 340);
+    check(
+      Math.abs(undoWheelOverlay.zoom - beforeWheelOverlay.zoom) < 0.004,
+      '24.2 (#23): одна «Отменить» возвращает масштаб колеса над оверлеем',
+      { before: beforeWheelOverlay.zoom, afterUndo: undoWheelOverlay.zoom },
     );
 
-    // Визир: готовый замер, затем второй палец во время нового черновика.
+    // Визир: колесо во время активного черновика линии не масштабирует кадр; затем готовый замер и хендоф.
     await compositionToggle(page, 'sighting', { tap: true });
     await page.waitForTimeout(180);
+    const beforeDraftWheel = await readStateAfterSave(page, 180);
     await page.mouse.move(ox - 45, oy - 35);
     await page.mouse.down();
-    await page.mouse.move(ox + 45, oy + 25, { steps: 6 });
+    await page.mouse.move(ox + 15, oy + 5, { steps: 4 });
+    await page.mouse.wheel(0, -300);
+    await page.mouse.move(ox + 45, oy + 25, { steps: 4 });
     await page.mouse.up();
-    await page.waitForTimeout(260);
+    await page.waitForTimeout(420);
+    const afterDraftWheel = await readStateAfterSave(page, 160);
+    check(
+      afterDraftWheel.zoom === beforeDraftWheel.zoom,
+      '24.2 (#23): колесо во время ведения черновика визира не сбивает масштаб кадра',
+      { before: beforeDraftWheel.zoom, after: afterDraftWheel.zoom },
+    );
     const completed2 = await cam24ToolDom(page);
     check(
       completed2.sightingCount === 1 && completed2.sightingDrafts === 0 && completed2.readoutKind === 'sighting',

@@ -41,6 +41,7 @@ import {
   DRAG_PITCH_DEG_PER_PX,
   DRAG_YAW_DEG_PER_PX,
   pointerIntent,
+  wheelZoomFactor,
   type SceneGesturesHandle,
 } from './gestures';
 import {
@@ -51,7 +52,7 @@ import {
   stopDrawingMode,
   type DrawingModeState,
 } from './drawingMode';
-import { SceneHistory, sceneValuesEqual } from './history';
+import { SceneHistory, ToolUndoStack, isUndoAvailable, sceneValuesEqual } from './history';
 import { LightPanel, type LightOperationKind } from './light';
 import { AnalysisPanel, type AnalysisOperationKind } from './analysisPanel';
 import {
@@ -60,6 +61,7 @@ import {
   COMPOSITION_READOUT_SIGHTING,
   CompositionPanel,
   drawCompositionOverlay,
+  shouldForwardOverlayWheel,
   type CompositionTool,
 } from './compositionPanel';
 import {
@@ -95,6 +97,7 @@ import {
   PNG_MIME_TYPE,
   canSharePngFile,
   canvasToPngBlob,
+  canvasToPngBlobAsync,
   classifyShareFailure,
   composeExportCanvas,
   cropBackgroundPlacement,
@@ -102,6 +105,8 @@ import {
   findPhotoRatio,
   formatPhotoFileName,
   freePngSize,
+  releaseCanvas,
+  supportsPngFileShare,
   type PhotoVariant,
 } from './photoExport';
 import { drawStudyOverlay } from './compositionExport';
@@ -355,12 +360,30 @@ interface SightingDraft {
   readoutKey: string;
 }
 
+/** Последняя проба пипетки: позиция в SVG (CSS px), HEX и данные readout. */
+interface PickerSampleState {
+  readonly x: number;
+  readonly y: number;
+  readonly hex: string;
+  readonly text: string;
+  readonly lightnessPct: number;
+  readonly rgb: string;
+  readonly source: 'scene' | 'stage';
+}
+
+interface CompositionToolSnapshot {
+  readonly sightingResult: SightingResult | null;
+  readonly pickerSample: PickerSampleState | null;
+}
+
 /** Последний завершённый замер визира. */
 let sightingResult: SightingResult | null = null;
 /** Текущий черновик линии под пальцем/стилусом/мышью. */
 let sightingDraft: SightingDraft | null = null;
 /** Последняя проба пипетки: позиция в SVG (CSS px) и HEX для маркера/readout. */
-let pickerSample: { x: number; y: number; hex: string } | null = null;
+let pickerSample: PickerSampleState | null = null;
+/** Временный стек отмены замеров визира и проб пипетки (#33). */
+const toolUndoStack = new ToolUndoStack<CompositionToolSnapshot>();
 /** Указатель, захваченный оверлеем (основной; координаты нужны для передачи камере). */
 let compositionPointer: {
   pointerId: number;
@@ -370,11 +393,9 @@ let compositionPointer: {
 } | null = null;
 /**
  * Хендоф двух пальцев камере: черновик визира отменён, оба указателя уже в
- * GestureTracker, а оверлей до отпускания всех пальцев не перехватывает ввод.
+ * GestureTracker, а оверлей до завершения жеста (onGestureEnd) не перехватывает ввод.
  */
 let sightingHandoff = false;
-/** Активные указатели, переданные камере при хендофе (до pointerup каждого). */
-const sightingHandoffPointers = new Set<number>();
 /**
  * Двухпальцевый жест камеры (или ПКМ/Пробел + ЛКМ), начатый на оверлее
  * активного инструмента «Визир»/«Пипетка». Пока он идёт, оверлей не
@@ -474,6 +495,7 @@ window.addEventListener('storage', (event) => {
   }
   const hadSurface = state.surface !== null;
   state = incoming;
+  toolUndoStack.clear();
   // Как и при отмене: если выбранной лампы в чужой сцене нет, активной снова
   // становится первая; иначе выбор лампы (только интерфейс) сохраняется.
   if (!getLamp(state, activeLamp)) activeLamp = 'primary';
@@ -815,6 +837,8 @@ function savePhotoWithSelection(): void {
   try {
     png = ratio ? { width: ratio.width, height: ratio.height } : freePngSize(crop.width, crop.height);
   } catch {
+    // Модальный <dialog> находится в top-layer: закрываем его ДО показа уведомления (#14).
+    hidePhotoFormat();
     pendingSave = null;
     showSaveNotice('Не удалось подготовить снимок. Сцена осталась прежней.', 3000);
     return;
@@ -822,13 +846,19 @@ function savePhotoWithSelection(): void {
   hidePhotoFormat();
   const now = new Date();
   const fileName = formatPhotoFileName(now);
-  let blob: Blob;
-  let file: File;
+  const shouldUseFileShare = prefersTouchQuality() && supportsPngFileShare(navigator, fileName);
+
+  let sceneCanvas: HTMLCanvasElement | null = null;
+  let exportCanvas: HTMLCanvasElement | null = null;
+  let handoffExportCanvasToAsync = false;
+  let syncBlob: Blob | null = null;
+  let syncFile: File | null = null;
+
   try {
     // Снимок — экранный кадр, обрезанный ровно по рамке: та же камера,
     // положение модели, масштаб, перспектива и поворот, без дополнительного
     // центрирования. Тон применяется временно и не меняет анализ на экране.
-    const sceneCanvas = scene.renderPhoto(png.width, png.height, crop, PHOTO_VARIANT_TONE[variant]);
+    sceneCanvas = scene.renderPhoto(png.width, png.height, crop, PHOTO_VARIANT_TONE[variant]);
     const placement = cropBackgroundPlacement(
       stageWidth,
       stageHeight,
@@ -840,14 +870,16 @@ function savePhotoWithSelection(): void {
     );
     // В режиме силуэта PNG получает то же светлое нейтральное поле, что и экран;
     // в остальных режимах фон — тот же градиент, что за головой на экране.
-    const exportCanvas = composeExportCanvas(
+    exportCanvas = composeExportCanvas(
       sceneCanvas,
       placement,
       state.composition.silhouette ? 'silhouette' : 'stage',
     );
-    // Большие временные холсты сразу отпускаем: на iPad память важна.
-    sceneCanvas.width = 0;
-    sceneCanvas.height = 0;
+    // Первый временный холст 2360×2360 отпускаем сразу после переноса на exportCanvas,
+    // чтобы не держать два больших 2D-буфера одновременно (#14).
+    releaseCanvas(sceneCanvas);
+    sceneCanvas = null;
+
     if (variant === 'study') {
       const context = exportCanvas.getContext('2d');
       if (context) {
@@ -882,20 +914,61 @@ function savePhotoWithSelection(): void {
         });
       }
     }
-    blob = canvasToPngBlob(exportCanvas);
-    exportCanvas.width = 0;
-    exportCanvas.height = 0;
-    file = new File([blob], fileName, { type: PNG_MIME_TYPE, lastModified: now.getTime() });
+
+    if (shouldUseFileShare) {
+      // На iPad/сенсорном устройстве с системным меню «Поделиться» кодируем
+      // синхронно, чтобы уложиться в пользовательский жест Safari.
+      syncBlob = canvasToPngBlob(exportCanvas);
+      releaseCanvas(exportCanvas);
+      exportCanvas = null;
+      syncFile = new File([syncBlob], fileName, { type: PNG_MIME_TYPE, lastModified: now.getTime() });
+    } else {
+      // На компьютере и без файлового «Поделиться» используем асинхронный
+      // canvas.toBlob: без лишней base64-копии и фриза основного потока (#14).
+      const canvasForAsync = exportCanvas;
+      const encoding = canvasToPngBlobAsync(canvasForAsync);
+      handoffExportCanvasToAsync = true;
+      photoBusy = true;
+      void encoding
+        .then(
+          (asyncBlob) => {
+            if (fatalShown || drawingMode.active) return;
+            pendingSave = null;
+            try {
+              downloadBlob(asyncBlob, fileName);
+            } catch {
+              showSaveNotice('Не удалось начать скачивание снимка. Сцена осталась прежней.', 3000);
+              return;
+            }
+            showSaveNotice('Снимок сохраняется в «Загрузки».');
+          },
+          () => {
+            pendingSave = null;
+            showSaveNotice('Не удалось подготовить снимок. Сцена осталась прежней.', 3000);
+          },
+        )
+        .finally(() => {
+          releaseCanvas(canvasForAsync);
+          photoBusy = false;
+        });
+    }
   } catch {
     pendingSave = null;
     showSaveNotice('Не удалось подготовить снимок. Сцена осталась прежней.', 3000);
     return;
+  } finally {
+    releaseCanvas(sceneCanvas);
+    if (!handoffExportCanvasToAsync) releaseCanvas(exportCanvas);
   }
+
+  if (!shouldUseFileShare || !syncBlob || !syncFile) return;
+  const blob = syncBlob;
+  const file = syncFile;
 
   // Компьютер (точный указатель) и браузер без системного меню «Поделиться»
   // сразу скачивают PNG. На телефоне и планшете с поддержкой файл уходит в
   // системное меню; отказ или сбой ведут в запасное окно «Файлы».
-  if (!prefersTouchQuality() || !canSharePngFile(navigator, file)) {
+  if (!canSharePngFile(navigator, file)) {
     pendingSave = null;
     try {
       downloadBlob(blob, fileName);
@@ -1018,7 +1091,7 @@ function renderUi(): void {
   if (!showLayer) hideToast();
 
   app.dataset.mode = alive && drawingMode.active ? 'drawing' : 'normal';
-  app.dataset.canUndo = history.canUndo ? 'true' : 'false';
+  app.dataset.canUndo = canUndoNow() ? 'true' : 'false';
   syncCompositionView();
 }
 
@@ -1079,8 +1152,24 @@ function markReady(): void {
 /* История: кнопка «Отменить» и группировка операций                   */
 /* ------------------------------------------------------------------ */
 
+function hasActiveLightAnimationDelta(): boolean {
+  return (
+    lightAnimation !== null &&
+    lightAnimation.moved &&
+    operationBase !== null &&
+    !sceneValuesEqual(state, operationBase)
+  );
+}
+
+function canUndoNow(): boolean {
+  return isUndoAvailable({
+    historyCanUndo: history.canUndo,
+    hasActiveLightAnimationDelta: hasActiveLightAnimationDelta(),
+  });
+}
+
 function updateUndoHistoryUi(): void {
-  const canUndo = history.canUndo;
+  const canUndo = canUndoNow();
   const hadFocus = document.activeElement === undoButton;
   undoButton.disabled = !canUndo;
   undoButton.setAttribute('aria-disabled', canUndo ? 'false' : 'true');
@@ -1094,7 +1183,11 @@ function updateUndoHistoryUi(): void {
 
 function commitOperation(before: SceneState, after: SceneState = state): boolean {
   const added = history.commit(before, after);
-  if (added) updateUndoHistoryUi();
+  if (added) {
+    // Новое изменение сцены важнее прежних замеров/проб: стек инструмента сбрасываем (#33).
+    toolUndoStack.clear();
+    updateUndoHistoryUi();
+  }
   return added;
 }
 
@@ -1178,6 +1271,19 @@ function undoLast(): void {
   // иначе следующий же кадр rAF затёр бы восстановленный азимут.
   if (lightAnimation) stopLightAnimation();
   finalizeActiveOperations(true);
+  // Если у сцены есть история и последними действиями были завершённые замеры
+  // визира или пробы пипетки, отменяем сначала их, не откатывая сцену (#33).
+  if (history.canUndo && toolUndoStack.canUndo) {
+    const snapshot = toolUndoStack.pop();
+    if (snapshot) {
+      cancelCompositionPointer();
+      applyCompositionToolSnapshot(snapshot);
+      updateUndoHistoryUi();
+      showUndoFeedback();
+      syncCompositionView();
+      return;
+    }
+  }
   const previous = history.undo(state);
   if (!previous) {
     updateUndoHistoryUi();
@@ -1189,6 +1295,10 @@ function undoLast(): void {
   // снова становится первая; если выбранная лампа на месте, выбор сохраняется.
   if (!getLamp(state, activeLamp)) activeLamp = 'primary';
   if (activeSources.size > 0) operationBase = state;
+  // Сцена изменилась: убираем устаревшую линию визира / маркер пробы и их readout (#33).
+  cancelCompositionPointer();
+  clearCompositionTransients();
+  if (activeCompositionTool !== null) setCompositionPrompt(activeCompositionTool);
   // Синхронно: 3D-сцена, панель (точка лампы, ползунок, aria), кнопка и localStorage.
   scene?.apply(state);
   lightPanel?.sync(state, activeLamp);
@@ -1435,7 +1545,41 @@ function clearCompositionTransients(): void {
   endSightingHandoff();
   sightingResult = null;
   pickerSample = null;
+  toolUndoStack.clear();
   if (compositionPanel) compositionPanel.setReadout(COMPOSITION_READOUT_IDLE, { kind: 'idle' });
+}
+
+/** Сохраняет предыдущий замер/пробу в стек отмены инструмента, если у сцены есть история (#33). */
+function recordToolUndoSnapshot(): void {
+  if (!history.canUndo) return;
+  toolUndoStack.push({
+    sightingResult,
+    pickerSample,
+  });
+}
+
+function showPickerSample(sample: PickerSampleState): void {
+  if (!compositionPanel) return;
+  compositionPanel.setReadout(sample.text, {
+    kind: 'picker',
+    hex: sample.hex,
+    lightness: sample.lightnessPct,
+    rgb: sample.rgb,
+    color: sample.hex,
+    source: sample.source,
+  });
+}
+
+function applyCompositionToolSnapshot(snapshot: CompositionToolSnapshot): void {
+  sightingResult = snapshot.sightingResult;
+  pickerSample = snapshot.pickerSample;
+  if (sightingResult) {
+    showSightingResult(sightingResult.measure, sightingResult);
+  } else if (pickerSample) {
+    showPickerSample(pickerSample);
+  } else {
+    setCompositionPrompt(activeCompositionTool);
+  }
 }
 
 /** Отпускает захват указателя и отменяет незавершённую линию (не трогая готовый замер). */
@@ -1469,6 +1613,7 @@ function handleCompositionToolChange(tool: CompositionTool): void {
     cancelCompositionPointer();
     sightingResult = null;
     pickerSample = null;
+    toolUndoStack.clear();
     setCompositionPrompt(tool);
   }
   if (tool === null) cancelCompositionPointer();
@@ -1516,15 +1661,17 @@ function sampleCompositionAt(point: Point, clientX: number, clientY: number): vo
   }
   const sample = formatColorSample(rgb);
   if (!sample) return;
-  pickerSample = { x: point.x, y: point.y, hex: sample.hex };
-  compositionPanel.setReadout(sample.text, {
-    kind: 'picker',
+  recordToolUndoSnapshot();
+  pickerSample = {
+    x: point.x,
+    y: point.y,
     hex: sample.hex,
-    lightness: sample.lightnessPct,
+    text: sample.text,
+    lightnessPct: sample.lightnessPct,
     rgb: `${sample.r},${sample.g},${sample.b}`,
-    color: sample.hex,
     source,
-  });
+  };
+  showPickerSample(pickerSample);
 }
 
 /**
@@ -1628,6 +1775,7 @@ function refreshCompositionOverlayGeometry(width: number, height: number): void 
     cancelCompositionPointer();
     sightingResult = null;
     pickerSample = null;
+    toolUndoStack.clear();
     if (compositionPanel) setCompositionPrompt(activeCompositionTool);
   }
   compositionOverlayKey = key;
@@ -1831,6 +1979,7 @@ function finishCompositionPointer(event: PointerEvent, commit: boolean): void {
       refreshSightingDraft(draft);
       const measure = measureSegment(draft.a, draft.b, compositionOverlayRect.height);
       if (measure) {
+        recordToolUndoSnapshot();
         sightingResult = {
           a: draft.a,
           b: { ...draft.b },
@@ -1918,14 +2067,16 @@ function onWindowOverlaySecondPointer(event: PointerEvent): void {
 }
 
 /**
- * Завершает жест камеры, начатый на оверлее (onGestureEnd из attachSceneGestures
- * приходит после отпускания последнего указателя). Инструмент снова получает
- * оверлей; история уже зафиксирована одним шагом endContinuous('canvas').
+ * Завершает жест камеры, начатый на оверлее или переданный через хендоф визира
+ * (onGestureEnd из attachSceneGestures приходит только после отпускания
+ * последнего активного указателя, включая 3-й и последующие пальцы, #23).
+ * Инструмент снова получает оверлей; история уже зафиксирована одним шагом 'canvas'.
  */
 function finishOverlayCameraGesture(): void {
-  if (!overlayCameraActive) return;
+  const wasActive = overlayCameraActive || sightingHandoff;
   overlayCameraActive = false;
-  renderCompositionOverlayNow();
+  sightingHandoff = false;
+  if (wasActive) renderCompositionOverlayNow();
 }
 
 /**
@@ -1933,7 +2084,8 @@ function finishOverlayCameraGesture(): void {
  * коснулся экрана — оверлей покрывает только свободную область). Отменяем
  * ожидание удержания и весь черновик (прежний завершённый замер остаётся),
  * передаём ОБА указателя камере в client CSS px и до отпускания всех пальцев
- * снимаем с оверлея захват (is-capturing), чтобы жест камеры не прерывался.
+ * (onGestureEnd в GestureTracker) снимаем с оверлея захват (is-capturing),
+ * чтобы жест камеры не прерывался даже при касании 3-м пальцем (#23).
  */
 function onWindowSightingPointerDown(event: PointerEvent): void {
   const draft = sightingDraft;
@@ -1957,10 +2109,6 @@ function beginSightingHandoff(draft: SightingDraft, event: PointerEvent): void {
   sightingDraft = null;
   clearSightingHoldTimer(draft);
   detachSightingDraftListeners();
-  sightingHandoff = true;
-  sightingHandoffPointers.clear();
-  sightingHandoffPointers.add(firstId);
-  sightingHandoffPointers.add(secondId);
   try {
     if (compositionOverlay.hasPointerCapture(firstId)) {
       compositionOverlay.releasePointerCapture(firstId);
@@ -1970,41 +2118,19 @@ function beginSightingHandoff(draft: SightingDraft, event: PointerEvent): void {
   }
   // Первый указатель — в последней известной client-точке ведения линии,
   // второй — в точке его pointerdown. Оба в CSS-пикселях клиента, как ждёт GestureTracker.
-  gestures?.adoptPointer(firstId, draft.clientX, draft.clientY);
-  gestures?.adoptPointer(secondId, event.clientX, event.clientY);
-  window.addEventListener('pointerup', onSightingHandoffPointerEnd, true);
-  window.addEventListener('pointercancel', onSightingHandoffPointerEnd, true);
-  window.addEventListener('lostpointercapture', onSightingHandoffPointerEnd, true);
-  window.addEventListener('blur', onSightingHandoffBlur);
-  window.addEventListener('pagehide', onSightingHandoffBlur);
+  const adoptedFirst = gestures?.adoptPointer(firstId, draft.clientX, draft.clientY) ?? false;
+  const adoptedSecond = gestures?.adoptPointer(secondId, event.clientX, event.clientY) ?? false;
+  if (adoptedFirst || adoptedSecond) {
+    sightingHandoff = true;
+  }
   restoreSightingReadout();
   renderCompositionOverlayNow();
 }
 
-function onSightingHandoffPointerEnd(event: PointerEvent): void {
-  if (!sightingHandoff) return;
-  if (!sightingHandoffPointers.has(event.pointerId)) return;
-  // Потеря захвата оверлеем при передаче первого пальца холсту (target —
-  // оверлей) не означает конца указателя: его up/cancel придёт на canvas.
-  if (event.type === 'lostpointercapture' && event.target !== canvas) return;
-  sightingHandoffPointers.delete(event.pointerId);
-  if (sightingHandoffPointers.size === 0) endSightingHandoff();
-}
-
-function onSightingHandoffBlur(): void {
-  if (sightingHandoff) endSightingHandoff();
-}
-
-/** Завершает хендоф: снимает временные слушатели и, если пальцев не осталось, возвращает захват оверлею. */
+/** Принудительно завершает хендоф (сброс композиции, «Для рисования», фатальная ошибка). */
 function endSightingHandoff(): void {
   const wasHandoff = sightingHandoff;
   sightingHandoff = false;
-  sightingHandoffPointers.clear();
-  window.removeEventListener('pointerup', onSightingHandoffPointerEnd, true);
-  window.removeEventListener('pointercancel', onSightingHandoffPointerEnd, true);
-  window.removeEventListener('lostpointercapture', onSightingHandoffPointerEnd, true);
-  window.removeEventListener('blur', onSightingHandoffBlur);
-  window.removeEventListener('pagehide', onSightingHandoffBlur);
   if (wasHandoff) renderCompositionOverlayNow();
 }
 
@@ -2488,6 +2614,11 @@ function applyLightAnimationTick(next: SceneState, slot: LampSlot): void {
   if (panelOpen && openedPanel === 'light') {
     lightPanel?.syncOrbit(state, slot);
   }
+  // При пустой истории кнопка «Отменить» активируется один раз с первым сдвигом
+  // лампы (#34), без лишних записей в DOM на следующих кадрах анимации.
+  if (undoButton.disabled && canUndoNow()) {
+    updateUndoHistoryUi();
+  }
   scheduleAnimationSave();
 }
 
@@ -2529,6 +2660,7 @@ function stopLightAnimation(): void {
     animationSaveTimer = null;
   }
   endContinuous('animation');
+  updateUndoHistoryUi();
   if (animation.moved) scheduleSave();
   lightPanel?.setAnimationActive(false);
   announce('Анимация света остановлена.');
@@ -2909,9 +3041,14 @@ function boot(): void {
     onToolChange: handleCompositionToolChange,
     onResetTools: handleCompositionResetTools,
     onSnapChange: handleCompositionSnapChange,
-    onTabChange: () => {
-      // Вкладка — только UI: шага истории нет. Оверлей и aria-состояния
-      // синхронизируются; активный инструмент панель уже сняла сама.
+    onTabChange: (tab) => {
+      // Вкладка — только UI: шага истории нет. Уход с «Композиции» полностью
+      // снимает временные следы инструментов (линию, пробу, черновик и readout),
+      // не трогая сохранённые направляющие, рамку и силуэт (#35).
+      if (tab !== 'composition') {
+        cancelCompositionPointer();
+        clearCompositionTransients();
+      }
       syncCompositionView();
     },
   });
@@ -2930,7 +3067,21 @@ function boot(): void {
   compositionOverlay.addEventListener(
     'wheel',
     (event) => {
-      if (activeCompositionTool !== null) event.preventDefault();
+      if (activeCompositionTool === null) return;
+      event.preventDefault();
+      if (
+        !shouldForwardOverlayWheel({
+          activeTool: activeCompositionTool,
+          ready,
+          fatalShown,
+          drawingActive: drawingMode.active,
+          modalOpen: photoFormat.open || saveFallback.open,
+          hasSightingDraft: sightingDraft !== null,
+        })
+      ) {
+        return;
+      }
+      onWheelZoom(wheelZoomFactor(event.deltaY, event.deltaMode));
     },
     { passive: false },
   );
