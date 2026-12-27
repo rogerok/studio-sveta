@@ -28,9 +28,12 @@ import './style.css';
 import {
   FRAME,
   SILHOUETTE_BOTTOM,
+  bottomPanelHeight,
   computeFrame,
+  isShortBottomLayout,
   layoutInfo,
   panViewByPixels,
+  sceneBackgroundCenter,
   transformPinchView,
 } from './framing';
 import {
@@ -2052,10 +2055,11 @@ function computeTopReserve(
   const desired = controlsBottom + 12 + (hintHeight > 0 ? hintHeight + 8 : 0);
   if (headTop >= desired) return 0;
   let reserve = Math.max(0, desired - headTop);
-  // Когда сверху резервируется место под подсказку, модели разрешено стать
-  // компактнее (до 80 px высоты кадра), чтобы подсказка гарантированно
-  // поместилась над силуэтом даже на коротком альбомном телефоне 568×320@200%.
-  const minModelSpace = hintHeight > 0 ? 80 : 140;
+  // Когда сверху резервируется место под подсказку или окно короткое, модели
+  // разрешено стать компактнее (до 80 px высоты кадра), чтобы кнопки и подсказка
+  // гарантированно не перекрывали макушку даже на коротких экранах.
+  const minModelSpace =
+    hintHeight > 0 ? 80 : Math.min(140, Math.max(80, height - layout.reserveBottom - desired));
   const maxReserve = Math.max(0, height - layout.reserveBottom - minModelSpace);
   for (let i = 0; i < 14; i += 1) {
     const frame = computeFrame(width, height, 1, reserve);
@@ -2081,23 +2085,12 @@ function refreshLayout(): void {
   app.dataset.layout = layout.mode;
   app.dataset.narrow = String(layout.narrow);
   app.dataset.phone = String(layout.phone);
+  app.dataset.short = String(isShortBottomLayout(width, height));
   app.style.setProperty('--reserve-right', `${layout.reserveRight}px`);
   app.style.setProperty('--reserve-bottom', `${layout.reserveBottom}px`);
   app.style.setProperty(
     '--panel-side-width',
     `${layout.phone ? FRAME.sidePhonePanelWidth : FRAME.sidePanelWidth}px`,
-  );
-  // На телефоне высота панели уже посчитана в layoutInfo (короткий экран
-  // получает меньшую панель). Возвращаем её из резерва, чтобы CSS и кадр
-  // опирались на одно число.
-  const bottomPanelHeight = layout.phone
-    ? Math.max(0, layout.reserveBottom - FRAME.bottomInset - FRAME.bottomGap)
-    : layout.narrow
-      ? FRAME.bottomNarrowHeight
-      : FRAME.bottomHeight;
-  app.style.setProperty(
-    '--panel-bottom-height',
-    `${bottomPanelHeight}px`,
   );
 
   // Пока открыта панель, кнопки-открыватели скрыты, и верхняя строка может
@@ -2109,6 +2102,14 @@ function refreshLayout(): void {
     if (rect.height > 0) measuredControlsBottom = Math.max(0, rect.bottom);
   }
   app.style.setProperty('--top-bar-bottom', `${measuredControlsBottom}px`);
+
+  // Высота нижней панели уже посчитана в layoutInfo с учётом высоты окна и
+  // дополнительно ограничена пространством под верхними кнопками, чтобы CSS
+  // и кадр опирались на одно число, а панель никогда не наезжала на шапку.
+  app.style.setProperty(
+    '--panel-bottom-height',
+    `${bottomPanelHeight(layout, height, measuredControlsBottom)}px`,
+  );
 
   // Во время «Для рисования» кадр неприкосновенен: не пересчитываем отступ,
   // даже если пришло событие resize. Актуальный расчёт произойдёт при выходе.
@@ -2175,22 +2176,28 @@ function refreshLayout(): void {
     const baseFrame = computeFrame(width, height, 1, reserveTop);
     const silhouetteBottom =
       height / 2 - (SILHOUETTE_BOTTOM - baseFrame.cameraY) * baseFrame.pxPerUnit;
-    const available = Math.floor(height - 12 - silhouetteBottom - 4);
-    app.style.setProperty('--scene-panel-max', `${Math.max(160, available)}px`);
+    const available = Math.floor(height - FRAME.bottomInset - silhouetteBottom - 4);
+    const maxBelowControls =
+      measuredControlsBottom > 0
+        ? Math.max(0, Math.floor(height - FRAME.bottomInset - measuredControlsBottom - 8))
+        : Math.max(0, Math.floor(height - FRAME.bottomInset - 8));
+    const scenePanelMax = Math.min(maxBelowControls, Math.max(96, available));
+    app.style.setProperty('--scene-panel-max', `${scenePanelMax}px`);
     // D-01: без нижнего порога выше доступного места — панель анализа не
-    // перекрывает модель ни на одном размере; если места мало, она прокручивается.
-    analysisPanelMax = Math.max(96, available);
+    // перекрывает модель и верхние кнопки; если места мало, она прокручивается.
+    analysisPanelMax = Math.min(maxBelowControls, Math.max(96, available));
   } else {
     analysisPanelMax = Math.max(140, Math.floor(height - measuredControlsBottom - 22));
   }
   app.style.setProperty('--analysis-panel-max', `${analysisPanelMax}px`);
 
-  // Светлое пятно фона следует за центром свободной области, где стоит голова.
+  // Светлое пятно фона следует за центром свободной области, где стоит голова:
+  // в боковой раскладке свободная область слева (centerX = (width - reserveRight) / 2).
   // Всё это не зависит от открытой панели: при её появлении фон не меняется.
-  sceneCenterXPercent = ((layout.reserveRight + (width - layout.reserveRight) / 2) / width) * 100;
+  const bgCenter = sceneBackgroundCenter(width, height, reserveTop);
+  sceneCenterXPercent = bgCenter.xPercent;
   app.style.setProperty('--scene-x', `${sceneCenterXPercent}%`);
-  const usableHeight = Math.max(1, height - layout.reserveBottom - reserveTop);
-  sceneCenterYPercent = Number((((reserveTop + usableHeight / 2) / height) * 100).toFixed(3));
+  sceneCenterYPercent = bgCenter.yPercent;
   app.style.setProperty('--scene-y', `${sceneCenterYPercent}%`);
 
   refreshCompositionOverlayGeometry(width, height);

@@ -50,6 +50,16 @@ export const FRAME = {
    */
   phoneShortPanelShare: 0.38,
   sidePhonePanelWidth: 300,
+  /**
+   * Короткие и квадратные окна (не телефон) в нижней раскладке: при высоте
+   * до 640 px панель пропорционально уменьшается (доля 0.38, как на телефоне),
+   * между 640 и 850 px доля плавно доходит до 0.46, поэтому 481×854, 540×900
+   * и планшеты сохраняют прежние 376/292 px без скачка.
+   */
+  bottomShortHeight: 640,
+  bottomFullShareHeight: 850,
+  bottomShortPanelShare: 0.38,
+  bottomFullPanelShare: 0.46,
 } as const;
 
 /**
@@ -117,7 +127,16 @@ export function layoutInfo(width: number, height: number): LayoutInfo {
     };
   }
   const narrow = width <= FRAME.narrowMaxWidth;
-  const panelHeight = narrow ? FRAME.bottomNarrowHeight : FRAME.bottomHeight;
+  const cap = narrow ? FRAME.bottomNarrowHeight : FRAME.bottomHeight;
+  const free = Math.max(0, height - FRAME.bottomInset - FRAME.bottomGap);
+  const t = clamp(
+    (height - FRAME.bottomShortHeight) / (FRAME.bottomFullShareHeight - FRAME.bottomShortHeight),
+    0,
+    1,
+  );
+  const share =
+    FRAME.bottomShortPanelShare + t * (FRAME.bottomFullPanelShare - FRAME.bottomShortPanelShare);
+  const panelHeight = Math.min(cap, Math.floor(free * share));
   return {
     mode: 'bottom',
     narrow,
@@ -125,6 +144,38 @@ export function layoutInfo(width: number, height: number): LayoutInfo {
     reserveRight: 0,
     reserveBottom: panelHeight + FRAME.bottomInset + FRAME.bottomGap,
   };
+}
+
+/**
+ * Короткое или квадратное окно (не телефон) в нижней раскладке: верхняя
+ * строка кнопок, подсказка и нижние панели переходят в компактный вид,
+ * чтобы оставлять место модели и не допускать наездов.
+ */
+export function isShortBottomLayout(width: number, height: number): boolean {
+  const layout = layoutInfo(width, height);
+  return layout.mode === 'bottom' && !layout.phone && height <= FRAME.bottomShortHeight;
+}
+
+/**
+ * Высота нижней панели света (`--panel-bottom-height`): берётся из резерва
+ * `layoutInfo` (единое число для кадра и CSS) и дополнительно ограничивается
+ * пространством под верхними кнопками, чтобы панель никогда не заходила на них.
+ */
+export function bottomPanelHeight(
+  layout: LayoutInfo,
+  height: number,
+  controlsBottom = 0,
+): number {
+  if (layout.mode !== 'bottom') {
+    return layout.narrow ? FRAME.bottomNarrowHeight : FRAME.bottomHeight;
+  }
+  const fromReserve = Math.max(0, layout.reserveBottom - FRAME.bottomInset - FRAME.bottomGap);
+  if (!(controlsBottom > 0) || !Number.isFinite(controlsBottom)) return fromReserve;
+  const maxBelowControls = Math.max(
+    0,
+    Math.floor(height - FRAME.bottomInset - controlsBottom - 8),
+  );
+  return Math.min(fromReserve, maxBelowControls);
 }
 
 export interface CameraFrame {
@@ -170,6 +221,24 @@ function freeViewMetrics(width: number, height: number, reserveTop = 0) {
   const centerX = usableWidth / 2;
   const centerY = safeTop + Math.max(usableHeight / 2, 0.5);
   return { w, h, layout, safeTop, usableWidth, usableHeight, baseScale, centerX, centerY };
+}
+
+/**
+ * Центр светлого пятна студийного фона (`--scene-x` / `--scene-y`) в процентах
+ * от размеров окна. Совпадает с `centerX`/`centerY` свободной области из
+ * `computeFrame`: в боковой раскладке свободная область всегда слева
+ * (`centerX = (width - reserveRight) / 2`).
+ */
+export function sceneBackgroundCenter(
+  width: number,
+  height: number,
+  reserveTop = 0,
+): { xPercent: number; yPercent: number } {
+  const m = freeViewMetrics(width, height, reserveTop);
+  return {
+    xPercent: Number(((m.centerX / m.w) * 100).toFixed(3)),
+    yPercent: Number(((m.centerY / m.h) * 100).toFixed(3)),
+  };
 }
 
 /**

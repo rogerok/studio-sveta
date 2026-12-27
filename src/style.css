@@ -171,8 +171,8 @@ input {
 }
 
 /* Узкое окно с обычным текстом: подсказка стоит вплотную над будущей
-   панелью, ниже силуэта модели по умолчанию. В портрете 820 и при крупном
-   тексте действуют прежние отступы. */
+   панелью, ниже силуэта модели по умолчанию. В портрете 820, на коротких
+   окнах и при крупном тексте действуют отдельные отступы. */
 .app[data-layout="bottom"][data-narrow="true"][data-text-scale="normal"] .hint {
   bottom: calc(var(--reserve-bottom, 0px) + env(safe-area-inset-bottom, 0px) - 16px);
 }
@@ -819,6 +819,7 @@ input {
   max-height: calc(100% - var(--top-bar-bottom, 64px) - 24px - env(safe-area-inset-top, 0px));
   overflow-y: auto;
   overscroll-behavior: contain;
+  touch-action: pan-y;
 }
 
 .model-head {
@@ -2877,7 +2878,7 @@ input {
 }
 
 .app[data-text-scale="large"][data-layout="side"]:not([data-phone="true"]) .scene-tabs,
-.app[data-text-scale="large"][data-layout="bottom"][data-narrow="true"]:not([data-phone="true"]) .scene-tabs {
+.app[data-text-scale="large"][data-layout="bottom"][data-narrow="true"]:not([data-phone="true"]):not([data-short="true"]) .scene-tabs {
   flex-direction: column;
 }
 
@@ -3910,10 +3911,10 @@ input {
    вторую строку, шапка росла с 50 до 108 px и при выбранной поверхности
    менялся верхний резерв кадра. Чуть более узкие поля (9×11, gap 6) возвращают
    все шесть кнопок в одну строку (≈754 px) без изменения кегля и высоты 50 px. */
-.app[data-layout="bottom"][data-narrow="false"]:not([data-phone="true"]):not([data-text-scale="large"])
+.app[data-layout="bottom"][data-narrow="false"]:not([data-phone="true"]):not([data-short="true"]):not([data-text-scale="large"])
   .top-controls
   .pill-button,
-.app[data-layout="bottom"][data-narrow="false"]:not([data-phone="true"]):not([data-text-scale="large"])
+.app[data-layout="bottom"][data-narrow="false"]:not([data-phone="true"]):not([data-short="true"]):not([data-text-scale="large"])
   .top-controls
   .light-trigger {
   gap: 6px;
@@ -4513,6 +4514,210 @@ input {
   .composition-tool {
     transition: none;
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* Короткие и квадратные окна (issue #1): компактная нижняя раскладка  */
+/* ------------------------------------------------------------------ */
+/* Не-телефонные окна с нижней панелью и высотой ≤ 640 px (480×360,
+   512×384, 600×400, 500×500, 640×480 и др.): верхняя строка кнопок
+   переходит в компактный 44-px режим (1–2 ряда вместо 3), подсказка
+   при закрытой панели стоит у нижнего края в свободной зоне резерва,
+   а панели сжимаются и прокручиваются внутри себя, не наезжая на шапку. */
+
+.app[data-layout="bottom"][data-short="true"] .top-controls {
+  top: calc(env(safe-area-inset-top, 0px) + 8px);
+  left: calc(env(safe-area-inset-left, 0px) + 10px);
+  right: calc(env(safe-area-inset-right, 0px) + 10px);
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.app[data-layout="bottom"][data-short="true"] .top-left,
+.app[data-layout="bottom"][data-short="true"] .top-right {
+  gap: 6px;
+}
+
+.app[data-layout="bottom"][data-short="true"] .top-right {
+  margin-left: auto;
+  justify-content: flex-end;
+}
+
+.app[data-layout="bottom"][data-short="true"][data-text-scale="normal"] .top-controls .pill-button,
+.app[data-layout="bottom"][data-short="true"][data-text-scale="normal"] .top-controls .light-trigger {
+  gap: 4px;
+  min-height: 44px;
+  padding: 5px 8px;
+  font-size: 0.8125rem;
+}
+
+.app[data-layout="bottom"][data-short="true"][data-text-scale="normal"] .top-controls .button-icon,
+.app[data-layout="bottom"][data-short="true"][data-text-scale="normal"] .top-controls .light-icon {
+  width: 16px;
+  height: 16px;
+}
+
+.app[data-layout="bottom"][data-short="true"][data-text-scale="large"] .top-right {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.app[data-layout="bottom"][data-short="true"] .return-button {
+  top: calc(env(safe-area-inset-top, 0px) + 8px);
+  left: calc(env(safe-area-inset-left, 0px) + 10px);
+  min-height: 46px;
+  padding: 9px 16px 9px 14px;
+  font-size: 0.9375rem;
+}
+
+.app[data-layout="bottom"][data-short="true"][data-text-scale="normal"] .hint,
+.app[data-layout="bottom"][data-short="true"][data-text-scale="large"] .hint {
+  bottom: calc(env(safe-area-inset-bottom, 0px) + 12px);
+  max-width: calc(100% - 24px);
+  padding: 8px 14px;
+  font-size: 0.875rem;
+}
+
+.app[data-hint-placement="top"][data-layout="bottom"][data-short="true"][data-text-scale="normal"] .hint,
+.app[data-hint-placement="top"][data-layout="bottom"][data-short="true"][data-text-scale="large"] .hint {
+  top: calc(var(--top-bar-bottom, 64px) + 8px);
+  bottom: auto;
+}
+
+.app[data-layout="bottom"][data-short="true"] .light-panel {
+  max-height: var(--panel-bottom-height, 284px);
+  padding: 8px 12px 10px;
+  border-radius: 22px;
+}
+
+.app[data-layout="bottom"][data-short="true"] .light-head {
+  margin-bottom: 4px;
+  gap: 4px 6px;
+}
+
+.app[data-layout="bottom"][data-short="true"] .light-title {
+  font-size: 1.125rem;
+}
+
+.app[data-layout="bottom"][data-short="true"] .light-number {
+  font-size: 1.5rem;
+}
+
+.app[data-layout="bottom"][data-short="true"] .light-animation {
+  padding: 8px 9px;
+  font-size: 0.8125rem;
+}
+
+.app[data-layout="bottom"][data-short="true"] .light-done {
+  min-width: 76px;
+  padding: 8px 12px;
+  font-size: 0.9375rem;
+}
+
+.app[data-layout="bottom"][data-short="true"] .light-body {
+  grid-template-columns: 124px minmax(0, 1fr);
+  column-gap: 12px;
+  align-items: start;
+}
+
+.app[data-layout="bottom"][data-short="true"] .orbit {
+  width: 116px;
+  height: 116px;
+}
+
+.app[data-layout="bottom"][data-short="true"] .orbit-caption {
+  margin-bottom: 2px;
+  font-size: 0.75rem;
+  white-space: normal;
+}
+
+.app[data-layout="bottom"][data-short="true"][data-text-scale="large"] .light-body {
+  grid-template-columns: minmax(0, 1fr);
+  row-gap: 6px;
+  justify-items: stretch;
+}
+
+.app[data-layout="bottom"][data-short="true"] .model-panel {
+  border-radius: 22px;
+}
+
+.app[data-layout="bottom"][data-short="true"] .scene-top {
+  padding: 8px 12px 4px;
+  border-radius: 21px 21px 0 0;
+  max-height: 40vh;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+}
+
+.app[data-layout="bottom"][data-short="true"] .scene-head {
+  gap: 6px;
+}
+
+.app[data-layout="bottom"][data-short="true"] .scene-head .model-title {
+  font-size: 1.125rem;
+}
+
+.app[data-layout="bottom"][data-short="true"] .scene-tab {
+  min-height: 44px;
+  padding: 5px 4px;
+  font-size: 0.75rem;
+}
+
+.app[data-layout="bottom"][data-short="true"] .scene-pane {
+  padding: 2px 12px 8px;
+}
+
+.app[data-layout="bottom"][data-short="true"][data-text-scale="large"] .scene-tabs {
+  flex-direction: row;
+  flex-wrap: nowrap;
+  justify-content: flex-start;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+}
+
+.app[data-layout="bottom"][data-short="true"][data-text-scale="large"] .scene-tab {
+  flex: 1 1 auto;
+  min-width: max-content;
+}
+
+.app[data-layout="bottom"][data-short="true"] .analysis-panel {
+  padding: 8px 12px;
+  border-radius: 22px;
+}
+
+.app[data-layout="bottom"][data-short="true"] .analysis-head {
+  margin-bottom: 4px;
+  gap: 4px 6px;
+}
+
+.app[data-layout="bottom"][data-short="true"] .analysis-title {
+  font-size: 1.125rem;
+}
+
+.app[data-layout="bottom"][data-short="true"] .analysis-tabs {
+  margin-bottom: 6px;
+}
+
+.app[data-layout="bottom"][data-short="true"][data-narrow="true"] .analysis-modes {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 4px;
+}
+
+.app[data-layout="bottom"][data-short="true"][data-narrow="true"] .analysis-mode {
+  flex: 1 1 auto;
+  min-width: max-content;
+  min-height: 44px;
+  padding: 5px 8px;
 }
 
 /* ------------------------------------------------------------------ */
