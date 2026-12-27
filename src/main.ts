@@ -111,7 +111,12 @@ import {
 } from './photoExport';
 import { drawStudyOverlay } from './compositionExport';
 import { prefersTouchQuality } from './quality';
-import { StudioScene, type SceneErrorKind } from './renderer';
+import {
+  StudioScene,
+  resolvePersistableState,
+  rollbackFailedSubjectState,
+  type SceneErrorKind,
+} from './renderer';
 import { ScenePanel, type ScenePickerOperationKind } from './scenePanel';
 import { getBackdrop, getSurface } from './environment';
 import { getSubject, isSubjectId, type SubjectId } from './subjects';
@@ -275,6 +280,15 @@ let ready = false;
  * заблокировался бы со старой моделью, а снимок молча экспортировал бы её же.
  */
 let subjectLoading = false;
+/** Последняя модель, успешно загруженная и подтверждённая рендерером (#9). */
+let confirmedSubject: SubjectId | null = null;
+/**
+ * Была попытка сохранить состояние, пока `state.subject` ещё грузился: после
+ * подтверждения загрузки нужно дозаписать новый `subject` в localStorage (#9).
+ */
+let pendingSubjectSave = false;
+/** WebGL-контекст временно потерян; сцена ждёт восстановления браузером (#12). */
+let contextLost = false;
 let panelOpen = false;
 /** Какая панель открыта (при panelOpen = true). */
 let openedPanel: PanelKind = 'light';
@@ -440,9 +454,16 @@ function cancelPendingSaves(): void {
   }
 }
 
+function persistSceneState(): void {
+  const safe = resolvePersistableState(state, confirmedSubject);
+  if (!safe) return;
+  pendingSubjectSave = safe.subject !== state.subject;
+  saveSceneState(storage, safe);
+}
+
 function flushSave(): void {
   cancelPendingSaves();
-  saveSceneState(storage, state);
+  persistSceneState();
 }
 
 function scheduleSave(): void {
@@ -463,7 +484,7 @@ function scheduleAnimationSave(): void {
   if (animationSaveTimer !== null) return;
   animationSaveTimer = window.setTimeout(() => {
     animationSaveTimer = null;
-    saveSceneState(storage, state);
+    persistSceneState();
   }, ANIMATION_SAVE_THROTTLE_MS);
 }
 
@@ -495,6 +516,7 @@ window.addEventListener('storage', (event) => {
   }
   const hadSurface = state.surface !== null;
   state = incoming;
+  pendingSubjectSave = false;
   toolUndoStack.clear();
   // Как и при отмене: если выбранной лампы в чужой сцене нет, активной снова
   // становится первая; иначе выбор лампы (только интерфейс) сохраняется.
@@ -783,7 +805,18 @@ function cancelPhotoFormat(): void {
 }
 
 function onPhotoSaveClick(): void {
-  if (!ready || fatalShown || drawingMode.active || subjectLoading || photoBusy || saveFallback.open || photoFormat.open) return;
+  if (
+    !ready ||
+    fatalShown ||
+    drawingMode.active ||
+    subjectLoading ||
+    contextLost ||
+    photoBusy ||
+    saveFallback.open ||
+    photoFormat.open
+  ) {
+    return;
+  }
   if (!scene) return;
   // Снимок фиксирует текущий кадр: бег лампы останавливается до открытия диалога.
   if (lightAnimation) stopLightAnimation();
@@ -824,7 +857,7 @@ function photoCropRect(format: FrameFormat, area: Rect): Rect {
 }
 
 function savePhotoWithSelection(): void {
-  if (!scene || subjectLoading || photoBusy) return;
+  if (!scene || subjectLoading || contextLost || photoBusy) return;
   if (!photoFormat.open) return;
   const format = readPhotoFormat(photoFormatSelection);
   const variant = readPhotoVariant(photoVariantSelection);
@@ -1053,12 +1086,13 @@ function renderUi(): void {
   undoButton.hidden = !showTop;
   drawingStart.hidden = !showTop;
   photoSave.hidden = !showTop;
-  // Пока выбранная модель грузится, оба действия ждут её готовности: кнопки
-  // недоступны и для касания, и для VoiceOver (как «Отменить», когда отменять нечего).
-  drawingStart.disabled = subjectLoading;
-  drawingStart.setAttribute('aria-disabled', subjectLoading ? 'true' : 'false');
-  photoSave.disabled = subjectLoading;
-  photoSave.setAttribute('aria-disabled', subjectLoading ? 'true' : 'false');
+  // Пока выбранная модель грузится или контекст WebGL восстанавливается, оба
+  // действия ждут готовности сцены (как «Отменить», когда отменять нечего).
+  const sceneBusy = subjectLoading || contextLost;
+  drawingStart.disabled = sceneBusy;
+  drawingStart.setAttribute('aria-disabled', sceneBusy ? 'true' : 'false');
+  photoSave.disabled = sceneBusy;
+  photoSave.setAttribute('aria-disabled', sceneBusy ? 'true' : 'false');
 
   const showTrigger = showTop && !panelOpen;
   trigger.hidden = !showTrigger;
@@ -1095,6 +1129,24 @@ function renderUi(): void {
   syncCompositionView();
 }
 
+function syncLoadingBanner(): void {
+  if (fatalShown) {
+    loading.hidden = true;
+    return;
+  }
+  if (contextLost) {
+    loading.textContent = 'Восстанавливаем сцену…';
+    loading.hidden = false;
+    return;
+  }
+  if (!ready || subjectLoading) {
+    loading.textContent = 'Загружаем модель…';
+    loading.hidden = false;
+    return;
+  }
+  loading.hidden = true;
+}
+
 function showFatal(kind: SceneErrorKind): void {
   // Бег лампы не должен пережить фатальную ошибку: останавливаем и фиксируем
   // накопленный шаг истории (если он есть), затем гасим всё остальное.
@@ -1108,6 +1160,8 @@ function showFatal(kind: SceneErrorKind): void {
   fatalShown = true;
   ready = false;
   subjectLoading = false;
+  contextLost = false;
+  pendingSubjectSave = false;
   pendingSave = null;
   photoBusy = false;
   hideSaveNotice();
@@ -1121,7 +1175,7 @@ function showFatal(kind: SceneErrorKind): void {
   operationBase = null;
   wheelBase = null;
   hideToast();
-  loading.hidden = true;
+  syncLoadingBanner();
   app.dataset.ready = 'false';
   canvas.setAttribute('aria-label', normalCanvasLabel);
   renderUi();
@@ -1131,14 +1185,14 @@ function showFatal(kind: SceneErrorKind): void {
   fatalText.textContent =
     kind === 'webgl'
       ? 'Обновите страницу. Если сцена не появилась, откройте её в Safari или другом современном браузере с включённым WebGL.'
-      : 'Обновите страницу. Если не поможет, проверьте, что iPad подключён к той же сети, что и компьютер.';
+      : 'Проверьте подключение к интернету и обновите страницу. Если ошибка повторяется, попробуйте открыть сайт чуть позже.';
   fatal.hidden = false;
 }
 
 function markReady(): void {
   ready = true;
   fatalShown = false;
-  loading.hidden = true;
+  syncLoadingBanner();
   app.dataset.ready = 'true';
   scene?.apply(state);
   syncSubjectUi();
@@ -1307,7 +1361,7 @@ function undoLast(): void {
   syncSubjectUi();
   if (hadSurface !== (state.surface !== null)) refreshLayout();
   cancelPendingSaves();
-  saveSceneState(storage, state);
+  persistSceneState();
   updateUndoHistoryUi();
   updateHint();
   showUndoFeedback();
@@ -2589,7 +2643,7 @@ function lightChangeAnnouncement(before: SceneState, after: SceneState): string 
  * beginContinuous; поэтому регистрация источника проверяется до первого тика.
  */
 function startLightAnimation(): void {
-  if (lightAnimation || drawingMode.active || fatalShown || !ready) return;
+  if (lightAnimation || drawingMode.active || fatalShown || contextLost || !ready) return;
   const slot: LampSlot = activeLamp;
   if (!getLamp(state, slot)) return;
   beginContinuous('animation');
@@ -2785,7 +2839,7 @@ function chooseSubject(id: SubjectId): void {
 /* ------------------------------------------------------------------ */
 
 function enterDrawingMode(): void {
-  if (!ready || fatalShown || subjectLoading || drawingMode.active) return;
+  if (!ready || fatalShown || subjectLoading || contextLost || drawingMode.active) return;
   endPanelOperations();
   // Этап 23: «Для рисования» — чистый кадр. Активный инструмент, линия и
   // проба снимаются; оверлей скрыт в renderUi, силуэт временно выключается
@@ -2978,17 +3032,63 @@ function boot(): void {
     scene = new StudioScene(canvas, {
       onReady: markReady,
       onError: (kind) => {
-        // Ошибка загрузки модели: рендерер уже создан, поэтому просто показываем сообщение.
+        // Стартовый сбой модели или невосстановимый WebGL: освобождаем сцену и показываем сообщение.
         scene?.dispose();
+        scene = null;
         showFatal(kind);
       },
       onLoadingChange: (busy) => {
         // Первичная загрузка уже показывает «Загружаем модель…» до markReady.
         subjectLoading = busy;
         if (!ready || fatalShown) return;
-        loading.textContent = 'Загружаем модель…';
-        loading.hidden = !busy;
+        syncLoadingBanner();
         renderUi();
+      },
+      onSubjectReady: (id) => {
+        confirmedSubject = id;
+        if (pendingSubjectSave && ready && !fatalShown && state.subject === id) {
+          pendingSubjectSave = false;
+          scheduleSave();
+        }
+      },
+      onSubjectLoadError: (failedId, fallbackId) => {
+        if (fatalShown) return;
+        const hadSurface = state.surface !== null;
+        state = rollbackFailedSubjectState(state, failedId, fallbackId, history);
+        if (operationBase && operationBase.subject === failedId) {
+          operationBase = withSubject(operationBase, fallbackId);
+        }
+        if (wheelBase && wheelBase.subject === failedId) {
+          wheelBase = withSubject(wheelBase, fallbackId);
+        }
+        if (state.subject === confirmedSubject) {
+          pendingSubjectSave = false;
+        }
+        syncSubjectUi();
+        scenePanel?.sync(state);
+        if (hadSurface !== (state.surface !== null)) refreshLayout();
+        updateUndoHistoryUi();
+        syncLoadingBanner();
+        renderUi();
+        const notice = `Не удалось загрузить «${getSubject(failedId).name}». Оставлена прежняя модель.`;
+        if (drawingMode.active) announce(notice);
+        else showSaveNotice(notice, 4200);
+      },
+      onContextLost: () => {
+        if (fatalShown) return;
+        stopLightAnimation();
+        endPanelOperations();
+        contextLost = true;
+        syncLoadingBanner();
+        renderUi();
+        announce('Контекст 3D временно потерян. Восстанавливаем сцену…');
+      },
+      onContextRestored: () => {
+        if (fatalShown) return;
+        contextLost = false;
+        syncLoadingBanner();
+        renderUi();
+        announce('Сцена восстановлена.');
       },
     });
   } catch {
