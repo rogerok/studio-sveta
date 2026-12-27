@@ -179,3 +179,75 @@ export class SceneHistory {
     this.entries.length = 0;
   }
 }
+
+/**
+ * Стек временных шагов измерительных инструментов («Визир» и «Пипетка», #33).
+ *
+ * Замеры и пробы не входят в SceneState и localStorage, но когда у сцены есть
+ * история отмены, стек хранит предыдущие снимки результата инструмента.
+ * Благодаря этому «Отменить» сначала снимает свежие замеры/пробы, не откатывая
+ * молча настройки сцены (поворот, свет, масштаб, модель). При любом новом
+ * коммите сцены, переключении вкладки, закрытии панели или сбросе инструментов
+ * стек очищается.
+ */
+export class ToolUndoStack<T> {
+  private readonly entries: T[] = [];
+  private readonly limit: number;
+
+  constructor(limit: number = HISTORY_LIMIT) {
+    if (!Number.isInteger(limit) || limit < 1) {
+      throw new RangeError('Предел стека отмены инструмента должен быть целым положительным числом');
+    }
+    this.limit = limit;
+  }
+
+  get size(): number {
+    return this.entries.length;
+  }
+
+  get canUndo(): boolean {
+    return this.entries.length > 0;
+  }
+
+  get capacity(): number {
+    return this.limit;
+  }
+
+  push(previous: T): void {
+    this.entries.push(previous);
+    if (this.entries.length > this.limit) {
+      this.entries.splice(0, this.entries.length - this.limit);
+    }
+  }
+
+  pop(): T | undefined {
+    return this.entries.pop();
+  }
+
+  peek(): T | undefined {
+    return this.entries[this.entries.length - 1];
+  }
+
+  clear(): void {
+    this.entries.length = 0;
+  }
+}
+
+export interface UndoAvailabilityInput {
+  /** В стеке истории сцены есть хотя бы один шаг. */
+  readonly historyCanUndo: boolean;
+  /** Идёт анимация света, уже сдвинувшая сцену относительно operationBase (#34). */
+  readonly hasActiveLightAnimationDelta: boolean;
+}
+
+/**
+ * Доступна ли кнопка «Отменить» прямо сейчас.
+ *
+ * При пустой истории сцены замеры визира и пробы пипетки сами по себе не
+ * включают «Отменить» (критерий #33 и инварианты E2E 23.4). Кнопка становится
+ * доступной при непустом стеке сцены либо когда запущена анимация света и
+ * сцена уже сдвинулась (#34) — поведение кнопки совпадает с Ctrl+Z.
+ */
+export function isUndoAvailable(input: UndoAvailabilityInput): boolean {
+  return input.historyCanUndo || input.hasActiveLightAnimationDelta;
+}

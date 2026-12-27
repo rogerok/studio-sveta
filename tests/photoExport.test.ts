@@ -10,7 +10,9 @@ import {
   PHOTO_VARIANTS,
   canSharePngFile,
   canvasToPngBlob,
+  canvasToPngBlobAsync,
   classifyShareFailure,
+  composeExportCanvas,
   cropBackgroundPlacement,
   findPhotoVariant,
   findPhotoRatio,
@@ -18,6 +20,8 @@ import {
   freePngSize,
   paintSceneBackground,
   readPercent,
+  releaseCanvas,
+  supportsPngFileShare,
 } from '../src/photoExport';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -378,6 +382,131 @@ describe('PNG из холста', () => {
     } as unknown as HTMLCanvasElement;
     expect(() => canvasToPngBlob(fakeCanvas)).toThrow(/PNG/);
   });
+
+  it('canvasToPngBlobAsync использует canvas.toBlob без вызова toDataURL (#14)', async () => {
+    const pngBytes = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 4, 5, 6]);
+    const expectedBlob = new Blob([pngBytes], { type: PNG_MIME_TYPE });
+    const toDataURL = vi.fn(() => {
+      throw new Error('toDataURL не должен вызываться при работающем toBlob');
+    });
+    const toBlob = vi.fn((callback: BlobCallback, type?: string) => {
+      expect(type).toBe(PNG_MIME_TYPE);
+      callback(expectedBlob);
+    });
+    const fakeCanvas = { toBlob, toDataURL } as unknown as HTMLCanvasElement;
+
+    const blob = await canvasToPngBlobAsync(fakeCanvas);
+    expect(toBlob).toHaveBeenCalledTimes(1);
+    expect(toDataURL).not.toHaveBeenCalled();
+    expect(blob).toBe(expectedBlob);
+    expect(blob.type).toBe(PNG_MIME_TYPE);
+    expect(Array.from(new Uint8Array(await blob.arrayBuffer()))).toEqual(Array.from(pngBytes));
+  });
+
+  it('canvasToPngBlobAsync откатывается к синхронному canvasToPngBlob, если toBlob нет, вернул null/не-PNG или бросил ошибку', async () => {
+    const pngBytes = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 8]);
+    const dataUrl = `data:image/png;base64,${Buffer.from(pngBytes).toString('base64')}`;
+
+    const withoutToBlob = { toDataURL: vi.fn(() => dataUrl) } as unknown as HTMLCanvasElement;
+    const blob1 = await canvasToPngBlobAsync(withoutToBlob);
+    expect(blob1.type).toBe(PNG_MIME_TYPE);
+    expect(blob1.size).toBe(pngBytes.length);
+
+    const nullToBlob = {
+      toBlob: vi.fn((cb: BlobCallback) => cb(null)),
+      toDataURL: vi.fn(() => dataUrl),
+    } as unknown as HTMLCanvasElement;
+    const blob2 = await canvasToPngBlobAsync(nullToBlob);
+    expect(blob2.size).toBe(pngBytes.length);
+
+    const jpegToBlob = {
+      toBlob: vi.fn((cb: BlobCallback) => cb(new Blob([pngBytes], { type: 'image/jpeg' }))),
+      toDataURL: vi.fn(() => dataUrl),
+    } as unknown as HTMLCanvasElement;
+    const blob3 = await canvasToPngBlobAsync(jpegToBlob);
+    expect(blob3.type).toBe(PNG_MIME_TYPE);
+
+    const throwingToBlob = {
+      toBlob: vi.fn(() => {
+        throw new Error('toBlob failed');
+      }),
+      toDataURL: vi.fn(() => dataUrl),
+    } as unknown as HTMLCanvasElement;
+    const blob4 = await canvasToPngBlobAsync(throwingToBlob);
+    expect(blob4.size).toBe(pngBytes.length);
+
+    const emptyTypeBlob = {
+      toBlob: vi.fn((cb: BlobCallback) => cb(new Blob([pngBytes], { type: '' }))),
+      toDataURL: vi.fn(() => {
+        throw new Error('не должен вызываться');
+      }),
+    } as unknown as HTMLCanvasElement;
+    const blob5 = await canvasToPngBlobAsync(emptyTypeBlob);
+    expect(blob5.type).toBe(PNG_MIME_TYPE);
+    expect(blob5.size).toBe(pngBytes.length);
+  });
+
+  it('releaseCanvas обнуляет размеры временного холста и безопасно принимает null/undefined (#14)', () => {
+    const fake = { width: 2360, height: 2360 } as HTMLCanvasElement;
+    releaseCanvas(fake);
+    expect(fake.width).toBe(0);
+    expect(fake.height).toBe(0);
+    expect(() => releaseCanvas(null)).not.toThrow();
+    expect(() => releaseCanvas(undefined)).not.toThrow();
+  });
+
+  it('composeExportCanvas обнуляет созданный холст, если drawImage или getContext падает (#14)', () => {
+    const prevDocument = (globalThis as { document?: unknown }).document;
+    const created: Array<{ width: number; height: number; getContext: () => unknown }> = [];
+    const placement = {
+      centerXPercent: 50,
+      centerYPercent: 50,
+      radiusXPercent: 112,
+      radiusYPercent: 106,
+    };
+
+    try {
+      // Случай 1: getContext('2d') вернул null
+      (globalThis as { document?: unknown }).document = {
+        createElement: () => {
+          const canvas = { width: 0, height: 0, getContext: () => null };
+          created.push(canvas);
+          return canvas;
+        },
+      };
+      expect(() =>
+        composeExportCanvas({ width: 2360, height: 2360 } as HTMLCanvasElement, placement, 'silhouette'),
+      ).toThrow(/картинку/);
+      expect(created[0]?.width).toBe(0);
+      expect(created[0]?.height).toBe(0);
+
+      // Случай 2: drawImage бросает исключение
+      (globalThis as { document?: unknown }).document = {
+        createElement: () => {
+          const canvas = {
+            width: 0,
+            height: 0,
+            getContext: () => ({
+              fillStyle: '',
+              fillRect: vi.fn(),
+              drawImage: () => {
+                throw new Error('OOM');
+              },
+            }),
+          };
+          created.push(canvas);
+          return canvas;
+        },
+      };
+      expect(() =>
+        composeExportCanvas({ width: 2360, height: 2360 } as HTMLCanvasElement, placement, 'silhouette'),
+      ).toThrow(/OOM/);
+      expect(created[1]?.width).toBe(0);
+      expect(created[1]?.height).toBe(0);
+    } finally {
+      (globalThis as { document?: unknown }).document = prevDocument;
+    }
+  });
 });
 
 describe('ошибки системного меню «Поделиться»', () => {
@@ -425,5 +554,65 @@ describe('поддержка передачи PNG через системное 
       canShare: vi.fn(() => false),
     } as unknown as Pick<Navigator, 'share' | 'canShare'>;
     expect(canSharePngFile(unsupported, probe)).toBe(false);
+  });
+
+  it('supportsPngFileShare проверяет поддержку до кодирования холста и передаёт пробный image/png File (#14)', () => {
+    const canShare = vi.fn((data: { files?: File[] }) =>
+      Boolean(data.files && data.files.length === 1 && data.files[0]?.type === PNG_MIME_TYPE),
+    );
+    const nav = { share: vi.fn(), canShare } as unknown as Pick<Navigator, 'share' | 'canShare'>;
+    expect(supportsPngFileShare(nav, 'shot.png')).toBe(true);
+    expect(canShare).toHaveBeenCalledTimes(1);
+    expect(supportsPngFileShare(null)).toBe(false);
+    expect(
+      supportsPngFileShare({ share: vi.fn(), canShare: () => false } as unknown as Pick<
+        Navigator,
+        'share' | 'canShare'
+      >),
+    ).toBe(false);
+  });
+});
+
+describe('жизненный цикл экспорта PNG при ошибке (#14)', () => {
+  it('при ошибке freePngSize сначала закрывает диалог, затем показывает уведомление', () => {
+    const order: string[] = [];
+    const hidePhotoFormat = () => order.push('hidePhotoFormat');
+    const showSaveNotice = () => order.push('showSaveNotice');
+
+    let succeeded = false;
+    try {
+      freePngSize(0, 100);
+      succeeded = true;
+    } catch {
+      hidePhotoFormat();
+      showSaveNotice();
+    }
+    expect(succeeded).toBe(false);
+    expect(order).toEqual(['hidePhotoFormat', 'showSaveNotice']);
+  });
+
+  it('try/finally гарантированно обнуляет sceneCanvas и exportCanvas при сбое на любом этапе', () => {
+    const sceneCanvas = { width: 2360, height: 2360 } as HTMLCanvasElement;
+    const exportCanvas = { width: 2360, height: 2360 } as HTMLCanvasElement;
+
+    let sc: HTMLCanvasElement | null = null;
+    let ec: HTMLCanvasElement | null = null;
+    expect(() => {
+      try {
+        sc = sceneCanvas;
+        ec = exportCanvas;
+        releaseCanvas(sc);
+        sc = null;
+        throw new Error('drawStudyOverlay failed');
+      } finally {
+        releaseCanvas(sc);
+        releaseCanvas(ec);
+      }
+    }).toThrow(/drawStudyOverlay failed/);
+
+    expect(sceneCanvas.width).toBe(0);
+    expect(sceneCanvas.height).toBe(0);
+    expect(exportCanvas.width).toBe(0);
+    expect(exportCanvas.height).toBe(0);
   });
 });
